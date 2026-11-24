@@ -79,6 +79,9 @@ typedef struct { int err; char *kbase; size_t klen; char *vbase; size_t vlen; } 
 mdbxgo_val_result        mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op);
 mdbxgo_val_result        mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
 mdbxgo_val_result        mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata, size_t kn, size_t vn, MDBX_put_flags_t flags);
+/* Puts n pairs packed in data as k0 v0 k1 v1 ..., lens[2*i] and lens[2*i+1] are their lengths.
+ * r.val counts the pairs put; on error r.err is the code of pair r.val. */
+mdbxgo_size_result       mdbxgo_cursor_put_batch(MDBX_cursor *cur, char *data, size_t *lens, size_t n, MDBX_put_flags_t flags);
 
 typedef struct {
     int err;
