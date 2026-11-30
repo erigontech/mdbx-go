@@ -2,8 +2,262 @@ ChangeLog
 =========
 
 The source code is available on [SourceCraft](https://sourcecraft.dev/dqdkfa/libmdbx) and mirror on [GitHub](https://github.com/Mithril-mine/libmdbx).
-Please use the `stable` branch or the latest release for production environment through staging, but the `master` branch for development a derivative projects.
+Please use the `stable` branch or the latest release for production environments through staging, and the `master` branch for development of derivative projects.
 Всё будет хорошо!
+
+## v0.14.5 at a release engineering stage
+
+A maintenance release of the stable line: backported fixes for data safety, corruption resistance, crashes and hangs, tools, the C++ API and Windows, plus a few new options.
+
+### Added:
+
+ - Added the `MDBX_opt_shrink_retry_period` option to rate-limit futile datafile-shrink attempts ([#170](https://github.com/Mithril-mine/libmdbx-devel/issues/170)) (backport).
+ - Added the man page for the `mdbx_defrag` utility (backport).
+ - Added the `MDBX_PATHNAME_T()` macro expanding a path literal to a wide string on Windows ([#200](https://github.com/Mithril-mine/libmdbx-devel/issues/200)) (backport).
+ - Added the dedicated `MDBX_DBG_ERR` logging level for `mdbx_setup_debug()` (backport).
+ - Added the `mdbx.lto` and `mdbx.sanitize` options to the Conan recipe (backport).
+
+### Changed:
+
+ - **Breaking:** Changed the C++ `env::mode`/`env::durability` enums to scoped; old names stay static aliases (backport).
+ - Changed the locking auto-selection to fallback to System V semaphores instead of the POSIX-2001
+   mutexes, which have no recovery from a dead lock owner, on all platforms including Android (the API
+   level 26 and above) and macOS
+   ([#565](https://github.com/Mithril-mine/libmdbx-devel/issues/565),
+   [#402](https://github.com/Mithril-mine/libmdbx-devel/issues/402)) (backport).
+ - Changed the routine open-time and database-creation logging from NOTICE to VERBOSE ([#535](https://github.com/Mithril-mine/libmdbx-devel/issues/535)) (backport).
+ - Changed the `MDBX_ENABLE_BUNCHES_REMOVAL=0` build to compile again ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+ - Changed `MDBX_APPEND` with a persistent cursor to read the last key from the leaf, not the root ([#66](https://github.com/Mithril-mine/libmdbx-devel/issues/66)) (backport).
+ - Changed the oldest-reader scan to bound retries under heavy reader churn ([#325](https://github.com/Mithril-mine/libmdbx-devel/issues/325)) (backport).
+ - Changed the locking auto-selection to prefer POSIX anonymous semaphores over the legacy System V IPC ([#80](https://github.com/Mithril-mine/libmdbx-devel/issues/80)) (backport).
+ - Changed `mdbx_env_defrag()` to adapt the movement batch to the time limit and to report full completion as success ([#55](https://github.com/Mithril-mine/libmdbx-devel/issues/55)) (backport).
+ - Changed the README and the doxygen API descriptions (backport).
+ - Changed `mdbx_defrag` to name every stopping reason and suggest `mdbx_copy -c` for full compaction (backport).
+ - Changed the `MDBX_GET_MULTIPLE` docs: a batch is a whole page of the current key's duplicates ([12/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+ - Changed the `mdbx_cursor_get_batch()` docs: which end-of-data code to expect in each case ([13/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+ - Changed the `mdbx_cursor_on_first()`/`on_last()` docs: whether moving in the direction makes sense ([14/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+ - Changed the per-fork internal cleanup logging from NOTICE to VERBOSE ([9/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+
+### Removed:
+
+ - **Breaking:** Removed the `MDBX_CPU_WRITEBACK_INCOHERENT` build option; weakly-ordered CPUs are always assumed ([#361](https://github.com/Mithril-mine/libmdbx-devel/issues/361)) (backport).
+
+### Fixed:
+
+ - Data safety and durability:
+    - Fixed a bunch-delete on an unpositioned cursor aborting assert-enabled builds ([#503](https://github.com/Mithril-mine/libmdbx-devel/issues/503)) (backport).
+    - Fixed a GC-record corruption when the retired-pages list grows during a GC write ([#494](https://github.com/Mithril-mine/libmdbx-devel/issues/494)) (backport).
+    - Fixed unbounded dense-solving work stalling commits on boundary GC shapes ([#497](https://github.com/Mithril-mine/libmdbx-devel/issues/497)) (backport).
+    - Fixed `mdbx_put(MDBX_CURRENT)` leaving a dangling cursor after a size error, crashing later operations ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed a 32-bit wrap distorting the geometry read from a database made on another-bitness host ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed a failed begin of a nested transaction corrupting the parent's geometry with a spurious resize-undo ([#448](https://github.com/Mithril-mine/libmdbx-devel/issues/448)).
+    - Fixed `mdbx_env_copy()` destroying a live database when the destination is the database's own file ([#450](https://github.com/Mithril-mine/libmdbx-devel/issues/450)).
+    - Fixed `mdbx_dump -a` omitting the main table's records when named tables exist ([#385](https://github.com/Mithril-mine/libmdbx-devel/issues/385)) (backport).
+    - Fixed failed disk writes silently passing as success, and a Windows crash on a large durable commit ([#47](https://github.com/Mithril-mine/libmdbx-devel/issues/47)) (backport).
+    - Fixed auxiliary page-write errors silently ignored, masking a failing disk ([#203](https://github.com/Mithril-mine/libmdbx-devel/issues/203)) (backport).
+    - Fixed a failed second in-process open releasing the first handle's file locks ([#59](https://github.com/Mithril-mine/libmdbx-devel/issues/59)) (backport).
+    - Fixed `mdbx_env_copy()` possibly deleting a pre-existing destination it could not lock ([#58](https://github.com/Mithril-mine/libmdbx-devel/issues/58)) (backport).
+    - Fixed copy destination handling: lock conflicts, orphan files and kept old tails ([#112](https://github.com/Mithril-mine/libmdbx-devel/issues/112)) (backport).
+    - Fixed `MDBX_CP_OVERWRITE` emptying the destination before the flags were validated ([#119](https://github.com/Mithril-mine/libmdbx-devel/issues/119)) (backport).
+    - Fixed `mdbx_drop()` on the internal free-list handle destroying the GC tree; now rejected ([#69](https://github.com/Mithril-mine/libmdbx-devel/issues/69)) (backport).
+    - Fixed a forged snapshot-age hint letting the writer reuse pages of live readers ([#81](https://github.com/Mithril-mine/libmdbx-devel/issues/81)) (backport).
+    - Fixed `mdbx_env_stat_ex()` under-counting the totals once a named table was used ([#108](https://github.com/Mithril-mine/libmdbx-devel/issues/108)) (backport).
+    - Fixed `mdbx_env_warmup()` crashing on a created-but-not-opened environment; now `MDBX_EPERM` ([#114](https://github.com/Mithril-mine/libmdbx-devel/issues/114)) (backport).
+    - Fixed the shrink decision using bookkeeping instead of the real file size, skipping shrinks ([#154](https://github.com/Mithril-mine/libmdbx-devel/issues/154)) (backport).
+    - Fixed `MDBX_NOMETASYNC`/`SAFE_NOSYNC` degrading to full syncs while a shrink stays deferred ([#154](https://github.com/Mithril-mine/libmdbx-devel/issues/154)) (backport).
+    - Fixed `mdbx_preopen_snapinfo()` reporting corruption for a weak checkpoint of the current boot ([#182](https://github.com/Mithril-mine/libmdbx-devel/issues/182)) (backport).
+    - Fixed `mdbx_env_defrag()` inside a write transaction losing committed data ([#306](https://github.com/Mithril-mine/libmdbx-devel/issues/306)) (backport).
+    - Fixed a compacting copy to a pipe reporting success but writing a wrong root page, losing records ([#309](https://github.com/Mithril-mine/libmdbx-devel/issues/309)) (backport).
+    - Fixed `mdbx_env_copy()` deleting an existing destination on an unrelated open failure ([#310](https://github.com/Mithril-mine/libmdbx-devel/issues/310)) (backport).
+    - Fixed a non-compacting copy on Linux that could be corrupt on some network or FUSE filesystems ([#327](https://github.com/Mithril-mine/libmdbx-devel/issues/327)) (backport).
+    - Fixed a copy of a private database being readable by its group on POSIX ([#331](https://github.com/Mithril-mine/libmdbx-devel/issues/331)) (backport).
+    - Fixed a failed flush in the pre-sync and meta-sync paths leaving the environment usable ([#322](https://github.com/Mithril-mine/libmdbx-devel/issues/322)) (backport).
+    - Fixed a failed range delete leaving a committable half-cut tree ([#311](https://github.com/Mithril-mine/libmdbx-devel/issues/311)) (backport).
+    - Fixed `mdbx_drop()` for MAIN_DBI with named tables leaking their pages; now refused ([#311](https://github.com/Mithril-mine/libmdbx-devel/issues/311)) (backport).
+    - Fixed a table rename staying applied after its transaction aborts, corrupting data ([#307](https://github.com/Mithril-mine/libmdbx-devel/issues/307)) (backport).
+
+ - Resistance to corrupted or crafted data:
+    - Fixed a damaged first meta-page failing the open with two intact ones at another page size ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed a crafted maximal-height tree writing one slot past the cursor stack in a root split ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed crafted huge item counts overflowing the estimate arithmetic; the result is clamped now ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed a crafted database aborting the assert-enabled builds on a DUPSORT cursor positioning; now rejected with `MDBX_CORRUPTED` ([#454](https://github.com/Mithril-mine/libmdbx-devel/issues/454)).
+    - Fixed a crafted database passing validation and later corrupting data or crashing on delete ([#57](https://github.com/Mithril-mine/libmdbx-devel/issues/57)) (backport).
+    - Fixed a crafted database corrupting on delete, and UB of an in-place zero-length duplicate update ([#63](https://github.com/Mithril-mine/libmdbx-devel/issues/63), [#444](https://github.com/Mithril-mine/libmdbx-devel/issues/444)) (backport).
+    - Fixed a divide-by-zero in `mdbx_cursor_put(MDBX_MULTIPLE)` on a zero element size; now rejected ([#73](https://github.com/Mithril-mine/libmdbx-devel/issues/73)) (backport).
+    - Fixed unbounded recursion on a crafted branch page forming a cycle when dropping a table ([#74](https://github.com/Mithril-mine/libmdbx-devel/issues/74)) (backport).
+    - Fixed a divide-by-zero in `mdbx_estimate_*()` on a crafted tree with zero leaf/branch counts ([#75](https://github.com/Mithril-mine/libmdbx-devel/issues/75)) (backport).
+    - Fixed an unclamped reader-table counter driving out-of-bounds reads and a heap overflow ([#79](https://github.com/Mithril-mine/libmdbx-devel/issues/79)) (backport).
+    - Fixed `mdbx_env_info_ex()`/`mdbx_env_chk()` scanning the reader table unclamped; now clamped ([#113](https://github.com/Mithril-mine/libmdbx-devel/issues/113)) (backport).
+    - Fixed the defragmentation walk becoming exponential on a tree with shared sub-trees ([#82](https://github.com/Mithril-mine/libmdbx-devel/issues/82)) (backport).
+    - Fixed a page-list merge listing one page twice, aliasing two b-tree nodes; now squeezed ([#83](https://github.com/Mithril-mine/libmdbx-devel/issues/83)) (backport).
+    - Fixed `mdbx_cursor_scroll()`/`distance()` indexing out of bounds on a huge `deepness` ([#85](https://github.com/Mithril-mine/libmdbx-devel/issues/85)) (backport).
+    - Fixed crafted duplicate-value offsets crashing or corrupting memory; now rejected ([#176](https://github.com/Mithril-mine/libmdbx-devel/issues/176)) (backport).
+    - Fixed `mdbx_gc_info()` looping forever while holding the writer lock ([#88](https://github.com/Mithril-mine/libmdbx-devel/issues/88)) (backport).
+
+ - Crashes, hangs and undefined behavior:
+    - Fixed a use of uninitialized cursor memory reported by MSan/Valgrind for non-dupsort tables (backport).
+    - Fixed negating `INT64_MIN` (formal undefined behavior) in the scroll and readahead heuristics ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_env_open()` hangs, wrong mode inheritance and a missed duplicate-open refusal ([#317](https://github.com/Mithril-mine/libmdbx-devel/issues/317)) (backport).
+    - Fixed undefined behavior in the JSON-integer key encoding for huge magnitudes (backport).
+    - Fixed the `MDBX_TXN_TRY` flag leaking into transaction state flags (backport).
+    - Fixed a rare internal structure corruption during rollback of a duplicate insertion (backport).
+    - Fixed an arithmetic overflow miscomputing the database size limit on 32-bit builds with large RAM (backport).
+    - Fixed `mdbx_replace_ex()` with overlapping buffers hanging or crashing the next operation ([#56](https://github.com/Mithril-mine/libmdbx-devel/issues/56)) (backport).
+    - Fixed a checked-build crash when a nested-transaction begin failed in the loose-page move ([#67](https://github.com/Mithril-mine/libmdbx-devel/issues/67)) (backport).
+    - Fixed a nested-transaction begin failing out-of-memory leaving the parent inconsistent ([#67](https://github.com/Mithril-mine/libmdbx-devel/issues/67)) (backport).
+    - Fixed `mdbx_cursor_count_ex()` writing past the caller's buffer with the legacy structure size ([#68](https://github.com/Mithril-mine/libmdbx-devel/issues/68)) (backport).
+    - Fixed the read-transaction lifecycle: parking after an error, cloning parked and unparking ([#104](https://github.com/Mithril-mine/libmdbx-devel/issues/104)) (backport).
+    - Fixed `mdbx_txn_rollback()` of a nested transaction leaving it unusable and failing the parent ([#103](https://github.com/Mithril-mine/libmdbx-devel/issues/103)) (backport).
+    - Fixed a forked child treating a failed unlock of an inherited lock as fatal at some log levels ([#111](https://github.com/Mithril-mine/libmdbx-devel/issues/111)) (backport).
+    - Fixed a compacting copy hanging forever when its writer thread hit a write error; now reported ([#171](https://github.com/Mithril-mine/libmdbx-devel/issues/171)) (backport).
+    - Fixed a double free and crash on a write error during a large commit; now reported ([#321](https://github.com/Mithril-mine/libmdbx-devel/issues/321)) (backport).
+    - Fixed `mdbx_enumerate_tables()` crashing or reading freed memory when racing with table operations ([#341](https://github.com/Mithril-mine/libmdbx-devel/issues/341)) (backport).
+    - Fixed repeating a delete after a key's last duplicate corrupting data or crashing; now a no-op ([#301](https://github.com/Mithril-mine/libmdbx-devel/issues/301), [#305](https://github.com/Mithril-mine/libmdbx-devel/issues/305)) (backport).
+    - Fixed a delete after a failed seek among duplicates corrupting memory; now safely refused ([#305](https://github.com/Mithril-mine/libmdbx-devel/issues/305)) (backport).
+    - Fixed a write through one cursor leaving others stale, so a later delete lost committed values ([#304](https://github.com/Mithril-mine/libmdbx-devel/issues/304)) (backport).
+    - Fixed lost load/store ordering on ARM-like CPUs in builds without C11 atomics ([#340](https://github.com/Mithril-mine/libmdbx-devel/issues/340), [#361](https://github.com/Mithril-mine/libmdbx-devel/issues/361)) (backport).
+    - Fixed `mdbx_env_chk()` heap corruption or a crash when a callback stopped the check early ([#314](https://github.com/Mithril-mine/libmdbx-devel/issues/314)) (backport).
+    - Fixed `mdbx_txn_park()`/`unpark()` crashing without a reader slot; now `MDBX_EPERM` ([#316](https://github.com/Mithril-mine/libmdbx-devel/issues/316)) (backport).
+    - Fixed `mdbx_cursor_renew()` crashing on a wrong cursor or transaction handle ([1/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed a child forked during another thread's database call hanging at exit; `fork()` now waits ([#324](https://github.com/Mithril-mine/libmdbx-devel/issues/324), [#329](https://github.com/Mithril-mine/libmdbx-devel/issues/329)) (backport).
+    - Fixed a racing writer tripping a checking-build assertion for every writer sharing the lock file ([#347](https://github.com/Mithril-mine/libmdbx-devel/issues/347)) (backport).
+    - Fixed the parent's cursors left on freed pages after a failed nested commit or checkpoint ([#326](https://github.com/Mithril-mine/libmdbx-devel/issues/326)) (backport).
+    - Fixed a crash or memory corruption after a resize failed with `MDBX_UNABLE_EXTEND_MAPSIZE` ([#334](https://github.com/Mithril-mine/libmdbx-devel/issues/334)) (backport).
+    - Fixed crashes in open transactions or `mdbx_env_warmup()` after the database size limit was raised ([#315](https://github.com/Mithril-mine/libmdbx-devel/issues/315)) (backport).
+    - Fixed `mdbx_replace()` with `MDBX_RESERVE` crashing; now rejected on tables with duplicates ([#166](https://github.com/Mithril-mine/libmdbx-devel/issues/166)) (backport).
+    - Fixed `mdbx_txn_rollback()` of a nested transaction corrupting the parent ([#103](https://github.com/Mithril-mine/libmdbx-devel/issues/103), [#124](https://github.com/Mithril-mine/libmdbx-devel/issues/124)) (backport).
+    - Fixed cloning a read transaction crashing on cleanup or reading recycled pages; fails cleanly now ([#128](https://github.com/Mithril-mine/libmdbx-devel/issues/128), [#148](https://github.com/Mithril-mine/libmdbx-devel/issues/148)) (backport).
+
+ - Wrong results and API behavior:
+    - Fixed `mdbx_cursor_get()` returning a stale value for the `MDBX_TO_*_GREATER_*` DUPSORT operations ([Mithril-mine/libmdbx#378](https://github.com/Mithril-mine/libmdbx/issues/378)) (backport).
+    - Fixed large transactions growing the datafile with `MDBX_ENABLE_BIGFOOT` disabled ([#605](https://github.com/Mithril-mine/libmdbx-devel/issues/605)) (backport).
+    - Fixed `mdbx_env_defrag()` stalling while free pages lie between the shrink goal edge and the data ([#589](https://github.com/Mithril-mine/libmdbx-devel/issues/589)) (backport).
+    - Fixed a writer crashing with `SIGBUS` while another thread of its process starts a read transaction ([#592](https://github.com/Mithril-mine/libmdbx-devel/issues/592)) (backport).
+    - Fixed `mdbx_env_defrag()` reporting success and no obstacles when stuck at an unmovable page ([#550](https://github.com/Mithril-mine/libmdbx-devel/issues/550)) (backport).
+    - Fixed `mdbx_env_defrag()` ignoring the time limit when the shrink goal is unreachable ([#550](https://github.com/Mithril-mine/libmdbx-devel/issues/550)) (backport).
+    - Fixed a rare SIGPIPE process-death on copying to a pipe closed by the reader; the `EPIPE` error is returned now ([#529](https://github.com/Mithril-mine/libmdbx-devel/pull/529)) (backport).
+    - Fixed the default geometry upper reaching the mappable limit exactly, breaking tool pipelines with `MDBX_TOO_LARGE` (backport).
+    - Fixed `MDBX_opt_sync_bytes` silently truncating an over-large threshold; now `MDBX_EINVAL` ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_txn_checkpoint()` leaving the latency report zeroed on the nothing-to-do path ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed the legacy `mdbx_txn_release_all_cursors()` symbol missing from the shared library ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_cursor_scroll()`/`distribute()` wrong results near the tree height on DUPSORT tables ([#84](https://github.com/Mithril-mine/libmdbx-devel/issues/84), [#123](https://github.com/Mithril-mine/libmdbx-devel/issues/123)) (backport).
+    - Fixed `mdbx_dbi_rename()` on a stale handle storing a stale record, corrupting the database ([#106](https://github.com/Mithril-mine/libmdbx-devel/issues/106)) (backport).
+    - Fixed table open/rename mishandling pseudo-names and cross-process drops, up to a crash ([#107](https://github.com/Mithril-mine/libmdbx-devel/issues/107), [#308](https://github.com/Mithril-mine/libmdbx-devel/issues/308)) (backport).
+    - Fixed `mdbx_env_chk()` leaving a dangling `result.tables` pointer after the check ([#93](https://github.com/Mithril-mine/libmdbx-devel/issues/93)) (backport).
+    - Fixed `mdbx_estimate_distance()` returning a negated result on one key's duplicates ([#86](https://github.com/Mithril-mine/libmdbx-devel/issues/86)) (backport).
+    - Fixed `mdbx_jsonInteger_from_key()` decoding the stored integer `0` as `INT64_MAX` ([#87](https://github.com/Mithril-mine/libmdbx-devel/issues/87)) (backport).
+    - Fixed `mdbx_txn_info()` doubling the dirty space and losing spilled pages with `MDBX_WRITEMAP` ([#117](https://github.com/Mithril-mine/libmdbx-devel/issues/117)) (backport).
+    - Fixed `mdbx_env_info_ex()` leaving the output unset on a not-open environment; zeroed now ([2/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `MDBX_NEXT/PREV_MULTIPLE` without `MDBX_DUPFIXED` giving empty data and moving past the end ([3/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `mdbx_estimate_range()` ignoring `begin_data`/`end_data`; `estimate_move()` erred on success ([4/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `mdbx_cursor_scan()` returning an error instead of `MDBX_RESULT_FALSE` on single-value keys ([5/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `MDBX_opt_txn_dp_initial` set before open being truncated to 32 bits ([6/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed a spurious `MDBX_READERS_FULL` right after dead reader slots were freed; now retried ([7/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed internal `N_TREE`/`N_DUP` flags in `mdbx_cursor_put()`/`del()` corrupting; now rejected ([8/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed a huge `mdbx_put(MDBX_MULTIPLE)` batch failing with `MDBX_TXN_FULL` instead of spilling ([10/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `mdbx_replace()` accepting `MDBX_ALLDUPS` and aliased data buffers; now `MDBX_EINVAL` ([11/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `mdbx_dbi_rename()` to the same name returning `MDBX_KEYEXIST` in debug builds; a no-op now ([15/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)) (backport).
+    - Fixed `MDBX_TO_PAIR_*` returning the key's first multi-value instead of the positioned one ([#313](https://github.com/Mithril-mine/libmdbx-devel/issues/313)) (backport).
+    - Fixed `mdbx_put(MDBX_CURRENT)` deleting all multi-values before checking the new value's size ([#313](https://github.com/Mithril-mine/libmdbx-devel/issues/313)) (backport).
+    - Fixed a 32-bit Linux process getting a far too small total RAM on hosts with 4 GiB or more ([#339](https://github.com/Mithril-mine/libmdbx-devel/issues/339)) (backport).
+    - Fixed `mdbx_env_delete()` leaving an orphan lock file and reporting success while still in use ([#345](https://github.com/Mithril-mine/libmdbx-devel/issues/345)) (backport).
+    - Fixed `mdbx_env_info_ex()` reporting the first writer's open-time mode instead of the current flags ([#338](https://github.com/Mithril-mine/libmdbx-devel/issues/338)) (backport).
+    - Fixed `MDBX_CP_RENEW_TXN` having no effect since v0.14.2, so a throttled copy failed spuriously ([#337](https://github.com/Mithril-mine/libmdbx-devel/issues/337)) (backport).
+    - Fixed a doubly-nested transaction failing with `MDBX_PROBLEM` with a custom spill option set ([#342](https://github.com/Mithril-mine/libmdbx-devel/issues/342)) (backport).
+    - Fixed a whole-table range delete resetting the table's sequence ([#311](https://github.com/Mithril-mine/libmdbx-devel/issues/311)) (backport).
+
+ - Platform-specific:
+    - Fixed a spurious opening assertion on the platforms packing local buffers loosely (macOS/arm64) (backport).
+    - Fixed C++ API compilation where `<compare>` is not pulled transitively (Android NDK) (backport).
+    - Fixed the batched writes on Windows after a mid-batch write failure: the cancelled requests are now drained before the ring's resources are reused ([#449](https://github.com/Mithril-mine/libmdbx-devel/issues/449)).
+    - Fixed a spurious internal assertion failure during page allocation on Windows ([#52](https://github.com/Mithril-mine/libmdbx-devel/issues/52)) (backport).
+    - Fixed Windows crashes when committing large write-mapped durable transactions (backport).
+    - Fixed Windows rejecting long environment values, e.g. long build paths (backport).
+    - Fixed Windows treating an empty `MDBX_DBG_*` value as unset; now returned as-is ([#109](https://github.com/Mithril-mine/libmdbx-devel/issues/109)) (backport).
+    - Fixed a Windows file-lock wait leaving the lock held or reporting false success ([#110](https://github.com/Mithril-mine/libmdbx-devel/issues/110)) (backport).
+    - Fixed exclusive-mode commits using the slow flush path; they are as fast as usual now ([#179](https://github.com/Mithril-mine/libmdbx-devel/issues/179)) (backport).
+    - Fixed a Windows hang: a long-lived read transaction deadlocking a writer growing the file ([#154](https://github.com/Mithril-mine/libmdbx-devel/issues/154)) (backport).
+    - Fixed the Windows I/O ring merging only two contiguous write chunks instead of all of them ([#111](https://github.com/Mithril-mine/libmdbx-devel/issues/111)) (backport).
+    - Fixed OpenBSD defaulting to POSIX-semaphore locking, where `sem_init()` always fails ([#115](https://github.com/Mithril-mine/libmdbx-devel/issues/115)) (backport).
+    - Fixed `osal_fseek_shut()` leaving a failing offset in the out-parameter ([#198](https://github.com/Mithril-mine/libmdbx-devel/issues/198)) (backport).
+    - Fixed MSVC+AddressSanitizer builds failing to compile ([#62](https://github.com/Mithril-mine/libmdbx-devel/issues/62)) (backport).
+    - Fixed linking with compiler-rt for `__builtin_cpu_supports()` by Clang (backport).
+    - Fixed FreeBSD defaulting to POSIX-semaphore locking that cannot detect a dead lock owner ([#328](https://github.com/Mithril-mine/libmdbx-devel/issues/328)) (backport).
+    - Fixed a rare Windows resize failure closing an unrelated application handle ([#333](https://github.com/Mithril-mine/libmdbx-devel/issues/333)) (backport).
+    - Fixed threads hanging forever starting a read transaction after a failed lock-file request ([#332](https://github.com/Mithril-mine/libmdbx-devel/issues/332)) (backport).
+    - Fixed `mdbx_env_delete()` with `ENSURE_UNUSED`/`WAIT_FOR_UNUSED` never deleting anything ([#336](https://github.com/Mithril-mine/libmdbx-devel/issues/336)) (backport).
+    - Fixed a signal during a POSIX/SysV lock wait making the environment fatal with `MDBX_PANIC` ([#323](https://github.com/Mithril-mine/libmdbx-devel/issues/323)) (backport).
+    - Fixed a failed file preallocation being ignored until write time with recent Linux headers ([#320](https://github.com/Mithril-mine/libmdbx-devel/issues/320)) (backport).
+    - Fixed a copy failing with `EBADF` without `fallocate()` on older Linux headers ([#330](https://github.com/Mithril-mine/libmdbx-devel/issues/330)) (backport).
+    - Fixed `mdbx_env_copy()` failing with `EEXIST` on a filesystem without direct I/O ([#331](https://github.com/Mithril-mine/libmdbx-devel/issues/331)) (backport).
+
+ - Tools:
+    - Fixed `mdbx_drop` aborting a transaction handle already terminated by a failed commit ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_load` silently dropping the rest of a dump line at an embedded NUL byte; now an error ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_load -p` failing on the main-table section of every multi-table dump ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_stat -r`/`-rr` exiting with failure for informational reader-table outcomes ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed tool loggers crashing on a null format and `mdbx_load` ctype calls on high-bit bytes ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_copy` options not clustering and SIGINT/SIGTERM being silently swallowed ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_chk` exiting with 3 instead of the documented interrupted code on a signal ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)) (backport).
+    - Fixed `mdbx_load` failing with a missing-file error when reading a dump from standard input ([#50](https://github.com/Mithril-mine/libmdbx-devel/issues/50)) (backport).
+    - Fixed `mdbx_chk` crashing on named sub-tables with the `-i`/`-s` options ([#49](https://github.com/Mithril-mine/libmdbx-devel/issues/49), [#51](https://github.com/Mithril-mine/libmdbx-devel/issues/51)) (backport).
+    - Fixed `mdbx_dump -p`/`mdbx_load` silently losing data when a key or value starts with a space ([#61](https://github.com/Mithril-mine/libmdbx-devel/issues/61)) (backport).
+    - Fixed `mdbx_dump -f` truncating the output file before the arguments were validated ([#71](https://github.com/Mithril-mine/libmdbx-devel/issues/71)) (backport).
+    - Fixed `mdbx_dump` reporting success on failed writes; `mdbx_load` took a truncated dump as complete ([#70](https://github.com/Mithril-mine/libmdbx-devel/issues/70)) (backport).
+    - Fixed `mdbx_dump`/`mdbx_load`/`mdbx_stat` mishandling table names with control characters ([#72](https://github.com/Mithril-mine/libmdbx-devel/issues/72)) (backport).
+    - Fixed `mdbx_chk` over-reading a corrupted GC record; the page count is clamped ([#76](https://github.com/Mithril-mine/libmdbx-devel/issues/76)) (backport).
+    - Fixed `mdbx_load -p -s` deleting every named table; `-s` after a header and `-N`/`-p` misbehaved ([#312](https://github.com/Mithril-mine/libmdbx-devel/issues/312)) (backport).
+    - Fixed `mdbx_load -b` failing on an unchanged batch; empty and long table names restored wrongly ([#312](https://github.com/Mithril-mine/libmdbx-devel/issues/312)) (backport).
+    - Fixed `mdbx_stat -f` failing on an empty GC and `mdbx_dump` closing a failed table as complete ([#312](https://github.com/Mithril-mine/libmdbx-devel/issues/312)) (backport).
+    - Fixed `mdbx_load` silently loading a dump truncated inside a table header; now reported ([#384](https://github.com/Mithril-mine/libmdbx-devel/issues/384)) (backport).
+    - Fixed `mdbx_chk -s` silently succeeding when the named table is absent; now an error ([#386](https://github.com/Mithril-mine/libmdbx-devel/issues/386)) (backport).
+    - Fixed `mdbx_cursor_get_batch(MDBX_FIRST)` returning only the tail of an already positioned cursor ([#151](https://github.com/Mithril-mine/libmdbx-devel/issues/151)) (backport).
+
+ - Performance:
+    - Fixed empty durable-mode commits still flushing the device, adding milliseconds to every no-op ([#64](https://github.com/Mithril-mine/libmdbx-devel/issues/64)) (backport).
+    - Fixed every no-sync write-map commit on Windows flushing the whole mapping ([#65](https://github.com/Mithril-mine/libmdbx-devel/issues/65)) (backport).
+    - Fixed the ~8x slowdown of short reads on Linux: ending a read-only transaction called `getpid()` ([#348](https://github.com/Mithril-mine/libmdbx-devel/issues/348)) (backport).
+
+ - C++ API:
+    - Fixed the C++ dumps API treating an empty source as a valid dump: the dump predicates now uniformly reject it ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)) (backport).
+    - Fixed the C++ `slice::is_printable(true)` treating UTF-8 lead bytes as printable extended-ASCII ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)) (backport).
+    - Fixed the C++ `slice::assign()` leaving a partially updated slice on a rejected length; the raw
+      pointer/length variant is no longer public ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)) (backport).
+    - Fixed the C++ `map_handle::info` mode accessors producing undeclared `key_mode`/`value_mode` values ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)) (backport).
+    - Fixed 32-bit overflow of the C++ hex and Base58 encoders' length estimation ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)) (backport).
+    - Fixed the C++ `buffer_pair_spec` allocator constructor being unconditionally `noexcept` ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)) (backport).
+    - Fixed the `*_managed` wrappers terminating the process on a failed close, with a use-after-free ([#60](https://github.com/Mithril-mine/libmdbx-devel/issues/60)) (backport).
+    - Fixed `mdbx::buffer` assignment from `std::string_view` allocating despite `noexcept`; now throws ([#78](https://github.com/Mithril-mine/libmdbx-devel/issues/78)) (backport).
+    - Fixed `mdbx::txn` slicing from `txn_managed` leaking the writer lock; now a compile error ([#77](https://github.com/Mithril-mine/libmdbx-devel/issues/77)) (backport).
+    - Fixed `cursor::erase("key")` erasing every value at the cursor instead of the named key ([#90](https://github.com/Mithril-mine/libmdbx-devel/issues/90), [#120](https://github.com/Mithril-mine/libmdbx-devel/issues/120)) (backport).
+    - Fixed `buffer` append functions reading freed storage on self-referencing sources ([#94](https://github.com/Mithril-mine/libmdbx-devel/issues/94), [#95](https://github.com/Mithril-mine/libmdbx-devel/issues/95), [#122](https://github.com/Mithril-mine/libmdbx-devel/issues/122), [#125](https://github.com/Mithril-mine/libmdbx-devel/issues/125), [#152](https://github.com/Mithril-mine/libmdbx-devel/issues/152)) (backport).
+    - Fixed a `0`/`NULL` pointer with a length building a reference to address zero; now a compile error ([#137](https://github.com/Mithril-mine/libmdbx-devel/issues/137), [#142](https://github.com/Mithril-mine/libmdbx-devel/issues/142), [#162](https://github.com/Mithril-mine/libmdbx-devel/issues/162)) (backport).
+    - Fixed `txn_managed::checkpoint()` dropping the handle on a core rejection, leaking the writer lock ([#89](https://github.com/Mithril-mine/libmdbx-devel/issues/89)) (backport).
+    - Fixed `cursor`/`env` slicing from owning temporaries leaking them; now a compile error ([#121](https://github.com/Mithril-mine/libmdbx-devel/issues/121)) (backport).
+    - Fixed wrappers throwing logic-error for non-error results, e.g. committing a broken txn ([#102](https://github.com/Mithril-mine/libmdbx-devel/issues/102)) (backport).
+    - Fixed overload-resolution traps: `if (slice)`, `move(op, key, value)`, `buffer(p, n)`, `hex()` ([#101](https://github.com/Mithril-mine/libmdbx-devel/issues/101)) (backport).
+    - Fixed the API not compiling in several documented configurations ([#100](https://github.com/Mithril-mine/libmdbx-devel/issues/100)) (backport).
+    - Fixed `buffer::reserve()` shrinking capacity, rejecting user memory, losing the allocator ([#99](https://github.com/Mithril-mine/libmdbx-devel/issues/99)) (backport).
+    - Fixed the lookup/scan wrappers throwing on empty tables and misreporting multimaps ([#98](https://github.com/Mithril-mine/libmdbx-devel/issues/98)) (backport).
+    - Fixed committing a parent with a live nested child double-freeing; now fails with `MDBX_BAD_TXN` ([#92](https://github.com/Mithril-mine/libmdbx-devel/issues/92)) (backport).
+    - Fixed flags conversion dropping `MDBX_NOSTICKYTHREADS` used with `MDBX_EXCLUSIVE` ([#318](https://github.com/Mithril-mine/libmdbx-devel/issues/318)) (backport).
+
+ - Resource leaks:
+    - Fixed four transaction error paths leaking table handles or promoting wrong geometry values ([#105](https://github.com/Mithril-mine/libmdbx-devel/issues/105)) (backport).
+    - Fixed the memory leak caused by a table name with zero length (backport).
+
+ - Minor:
+    - Fixed the non-printf logger passing the full length on truncation; now terminated ([#116](https://github.com/Mithril-mine/libmdbx-devel/issues/116)) (backport).
+    - Fixed `mdbx_strerror()` having no message for `MDBX_BACKLOG_DEPLETED`, crashing error handlers ([#96](https://github.com/Mithril-mine/libmdbx-devel/issues/96)) (backport).
+    - etc...
+
+### Appreciations:
+
+ - [SSE4](https://github.com/SSE4) for reporting and fixing the writer crash on a concurrent start of a read transaction.
+ - [azhmur](https://github.com/azhmur) for reporting the `mdbx_cursor_get()` defect with the `MDBX_TO_*_GREATER_*` operations on DUPSORT tables, with a reproducer and the fix suggestion.
+ - [Andrea Lanfranchi](https://github.com/AndreaLanfranchi) for bug reporting and assistance with fixing ones.
+
+--------------------------------------------------------------------------------
 
 ## v0.14.4 "Skynet Eve" (Накануне Skynet) at 2026-09-18
 
@@ -15,12 +269,12 @@ Recommended for use in production.
  The project website [libmdbx.dqdkfa.ru](https://libmdbx.dqdkfa.ru/) has been re-created:
    - The advice, explanations, questions and answers, from correspondence, forums and other sources have been compiled.
    - All information has been aggregated into a knowledge base, and the corresponding sections have been compiled on the website.
-   - The documentation generated via Doxgygen has been moved to /doxygen, with old links redirection.
+   - The documentation generated via Doxygen has been moved to /doxygen, with old links redirection.
    - A lot of work has been done using AI.
 
 ### Appreciations:
 
- - [Andrea Lanfranchi](https://github.com/AndreaLanfranchi) for bugs reporting and assistant fix ones.
+ - [Andrea Lanfranchi](https://github.com/AndreaLanfranchi) for bug reporting and assistance with fixing ones.
 
 ### Backward compatibility breaks:
 
@@ -32,22 +286,23 @@ Recommended for use in production.
 
  - The "crash" meaning clarified in the documentation.
  - Prefer to use non-portable `fallocate()` to avoid emulation in glibc.
- - More CI workflows: CLANG-ARM64 on Windows, MingGW both 32- and 64- bitness, etc.
+ - More CI workflows: CLANG-ARM64 on Windows, MinGW both 32- and 64-bit bitness, etc.
  - Refined `mdbx_get_sysraminfo()` internals for better `avail_pages` estimation.
- - Clariied `mdbx_env_defrag()` to eliminate doubts about the non‑impact of `result=nullptr` on the returned code.
+ - Clarified `mdbx_env_defrag()` to eliminate doubts about the non‑impact of `result=nullptr` on the returned code.
+
 ### Fixes:
 
  - Fixed `entry point _except_handler4 not found in mdbx.dll` in 32-bit build with `MDBX_WITHOUT_MSVC_CRT=ON`.
  - Fixed building by CLANG/LLVM on Windows, including Microsoft Clang from Visual Studio.
- - Fixed `scan4seq_neon()` for LLP4/ARM64-Windows.
+ - Fixed `scan4seq_neon()` for LLP64/ARM64-Windows.
  - Fixed building for Win32 with `MDBX_NATIVE_SEH=OFF` without MASM, including cross-compilation cases.
- - Fixed division truncation/underflow in the `default_rp_augment_limit()` which lead to too low and "stepwise" default `MDBX_opt_rp_augment_limit`.
- - Fixed regression leads returning `MDBX_BAD_TXN` instead of `MDBX_OUSTED` in particular cases.
+ - Fixed division truncation/underflow in the `default_rp_augment_limit()` which led to too low and "stepwise" default `MDBX_opt_rp_augment_limit`.
+ - Fixed regression leading to returning `MDBX_BAD_TXN` instead of `MDBX_OUSTED` in particular cases.
  - Fixed doxygen mis-reference to the `mdbx_set_panic()`.
- - Fixed missing sub-page header check inside `page_check()` what could be causing `SIGSEGV` during checking a corrupted database.
+ - Fixed missing sub-page header check inside `page_check()` which could cause `SIGSEGV` when checking a corrupted database.
 
 ### Misc:
-  - The title of the "MAC chat" link has been changed and the icon has been removed.
+ - The title of the "MAC chat" link has been changed and the icon has been removed.
 
 --------------------------------------------------------------------------------
 
@@ -71,7 +326,7 @@ in memory of [Anatoly Kitov](https://en.wikipedia.org/wiki/Anatoly_Kitov), a pio
 
 ### Backward compatibility breaks:
 
- - Now API functions that do not receive a transaction in arguments, but require a write lock, always checks that the current thread owns (launched) the writing transaction.
+ - Now API functions that do not receive a transaction in arguments, but require a write lock, always check that the current thread owns (launched) the writing transaction.
    If the current thread does NOT own the writing transaction (did not start it), then the write-transaction lock will be acquired.
    This can lead to deadlock in `MDBX_NOSTICKYTHREADS` mode!
 
@@ -94,20 +349,20 @@ in memory of [Anatoly Kitov](https://en.wikipedia.org/wiki/Anatoly_Kitov), a pio
 
  - Restructured project directories, renamed `ut_and_examples` into `examples`, etc.
 
- - The `mdbx_replace_ex()` now returns only previous data from a DB, but never new ones, even it has the same value.
+ - The `mdbx_replace_ex()` now returns only previous data from a DB, but never new ones, even if it has the same value.
 
 ### Improvements:
 
  - Deferred invalidation of the dbi-handles of dropped tables has been implemented until the corresponding transactions are committed.
 
-   Previously, libmdbx implemented the behavior historically inherited from LMDB, when handles of a dropped tables were immediately closed, regardless of the possible subsequent abortion of such transactions.
-   Now, when tables are dropped, both ones associated handles and data remain available for other transactions running in parallel within the current process.
+   Previously, libmdbx implemented the behavior historically inherited from LMDB, when handles of dropped tables were immediately closed, regardless of the possible subsequent abortion of such transactions.
+   Now, when tables are dropped, both their associated handles and data remain available for other transactions running in parallel within the current process.
 
-   This improvement has been asking for a long time, but it required a lot of preparation and refactoring which are done step-by-step during a few last releases.
+   This improvement has been requested for a long time, but it required a lot of preparation and refactoring which are done step-by-step during a few last releases.
 
  - Embarcadero C++ Builder now could be used to build libmdbx on Windows.
 
- - Allowed to use cursors bonded to the same table/DBI, but to different read-only transaction, in an API with multiple cursors in the parameters.
+ - Allowed to use cursors bonded to the same table/DBI, but to different read-only transactions, in an API with multiple cursors in the parameters.
 
  - Added the missing recipe for Conan to an amalgamated source code.
 
@@ -136,17 +391,17 @@ in memory of [Anatoly Kitov](https://en.wikipedia.org/wiki/Anatoly_Kitov), a pio
 
  - Fixed `ERROR_LOCK_VIOLATION` during defrag on Windows in operation modes using overlapped I/O.
 
- - Fixed the regression/bug in the copy-without-compaction code, which leads to produce a copy without a payload.
+ - Fixed the regression/bug in the copy-without-compaction code, which led to producing a copy without a payload.
 
  - Fixed `env_owned_wrtxn()` to avoid by-pass locking in the `MDBX_NOSTICKYTHREADS` mode.
 
- - Fixed unreasonably high memory 2GB consumption in `mdbx_load` utility due to leftover debug changes.
+ - Fixed unreasonably high 2GB memory consumption in `mdbx_load` utility due to leftover debug changes.
 
  - Fixed loss of `mincore()` cache due erase/overwrite on insert.
 
  - Fixed a lot of typos and a few bugs detected by CodeQL.
 
- - Fixed loosing of global init and thread-local-storage destructors in static library build by MinGW toolchain in particular cases.
+ - Fixed losing of global init and thread-local-storage destructors in static library build by MinGW toolchain in particular cases.
 
  - Rare or specific conditions:
     - Fixed major typo in condition inside `latch_maindb_locked()`.
@@ -155,18 +410,18 @@ in memory of [Anatoly Kitov](https://en.wikipedia.org/wiki/Anatoly_Kitov), a pio
     - Fixed potential buffer over-read by `fgets()` in `mdbx_load` utility.
     - Fixed missing `return` statement in one of the error paths inside `mdbx_cursor_bind()`.
     - Fixed extra rdt-unlock in the failure path of `dxb_resize()`.
-    - Fixed NULL deference in `walk_pgno()` when operating on a corrupted DB, which also affects `mdbx_chk` utility.
+    - Fixed NULL dereference in `walk_pgno()` when operating on a corrupted DB, which also affects `mdbx_chk` utility.
 
  - Resource leaks:
     - Fixed `mach_port_t` leak inside `mdbx_get_sysraminfo()`.
     - Fixed Windows section handle leak inside `osal_mresize()` in unsuccessful case.
-    - Fixed a leak of the table name in the failure path of `dbi_open_locked()` in a specific cases.
+    - Fixed a leak of the table name in the failure path of `dbi_open_locked()` in specific cases.
     - Fixed minor leaks/non-cleanup when `defrag_init()` failed.
     - Fixed `cond_pair` leak in the failure path of `copy_with_compacting()`.
 
  - Spilling:
     - Fixed spurious assertion inside `spill_cursor_keep()`.
-    - Fixed committing a pure nested transaction has a spilled pages.
+    - Fixed committing a pure nested transaction that has spilled pages.
     - Fixed a case when a prepared GC-slots are spilled-out during `gc_update()`.
     - Fixed a leak of spilled pages list on a nested transaction abort.
     - Reworked internal cursors cloning to be compatible with subsequent pages tracking before spilling.
@@ -176,7 +431,7 @@ in memory of [Anatoly Kitov](https://en.wikipedia.org/wiki/Anatoly_Kitov), a pio
     - Fixed spilling/accounting for `MDBX_AVOID_MSYNC=ON`.
 
  - C++ API:
-    - Fixed ODR violations warnings from modern GCC while both LTO and UBSAN are enabled.
+    - Fixed ODR violation warnings from modern GCC while both LTO and UBSAN are enabled.
     - Fixed UTF-8 U+100000..U+10FFFF range checking/decoding inside `mdbx::slice::is_printable()`.
     - Fixed missing headroom reservation in several `mdbx::buffer<>` methods.
     - Fixed missing `enable_validation(flags & MDBX_VALIDATION)` inside `mdbx::env::operate_options::operate_options()`.
@@ -185,18 +440,18 @@ in memory of [Anatoly Kitov](https://en.wikipedia.org/wiki/Anatoly_Kitov), a pio
     - Fixed UB in case empty array passed to `mdbx::cursor::distribute()`.
     - Fixed `enable_validation` in the `std::ostream &operator<<(::std::ostream &, const env::operate_options &)`.
     - Added missing `mdbx::cursor::estimate(move_operation operation, const slice &key)`, `mdbx::env::extra_runtime_option::presync_threshold` and `mdbx::env::geometry::&operator=()`.
-    - Fixed using wide characher count instead of bytes in `mdbx::slice` and `mdbx::buffer<>` methods.
+    - Fixed using wide character count instead of bytes in `mdbx::slice` and `mdbx::buffer<>` methods.
     - Fixed `mdbx::buffer::reserve()` and `mdbx::buffer::assign()` for cases when buffer hold a reference to external data.
     - Fixed `mdbx::txn::extract()`, `mdbx::txn::replace()` and `mdbx::txn::replace_reserve()`.
     - Re-enabled `mdbx::buffer(std::basic_string<>, ...)` constructors.
 
  - Minors:
     - Fixed assertions triggering in specific scenarios of creating and renaming tables within nested transactions.
-    - Fixed handling a returned intermediate error codes in `meta_wipe_steady()`.
+    - Fixed handling returned intermediate error codes in `meta_wipe_steady()`.
     - Fixed UBSAN issue inside thread-local storage destructor callback when DB opened in a without-lck (exclusive read-only) mode.
     - Fixed the exit status of `mdbx_load` for specific error cases.
     - Fixed running `ctest -T memcheck` by adding workaround of CTest/CMake bugs for Valgrind parameters.
-    - Fixed/removed leftover usage of float point in `mdbx_stat` utility.
+    - Fixed/removed leftover usage of floating point in `mdbx_stat` utility.
     - Fixed `mdbx_defrag` for `-f` option handling.
     - Fixed MSVC warnings of implicit narrow type-casting.
     - Added compile-time guard for C11 atomics to avoid wrong code generation on non-x86 platforms by MSVC.
@@ -348,7 +603,7 @@ The forward-looking release with new major features and internal refactoring.
 
 ### Fixes:
 
- - Almost all of these fixes were included in previous releases of the stable branch version 0.13.x. Therefore, should not assume that these fixes are related specifically to release 0.14.2.
+ - Almost all of these fixes were included in previous releases of the stable branch version 0.13.x. Therefore, one should not assume that these fixes are related specifically to release 0.14.2.
 
  - Fixed a critical error in the `mdbx_env_resurrect_after_fork()` functionality when using SysV semaphores.
 
@@ -416,9 +671,9 @@ English version [by liar Google](https://libmdbx-dqdkfa-ru.translate.goog/md__ch
 
  - [Erigon](https://erigon.tech/) за спонсорство.
  - [Alain Picard](https://github.com/castortech) for support [Java bindings](https://github.com/castortech/mdbxjni) and MacOS universal binaries patch for CMake build scenario,
-   also for bug reporting (put-`MDBX_MULTIPLE` regression). Big thank for assistance with debugging and testing.
+   also for bug reporting (put-`MDBX_MULTIPLE` regression). Big thanks for assistance with debugging and testing.
  - [Alex Sharov](https://github.com/AskAlexSharov) за сообщение об ошибках и тестирование.
- - [Виктору Логунову](https://t.me/vl_username) за сообщение об опечатки в имени переменной в Conan-рецепте.
+ - [Виктору Логунову](https://t.me/vl_username) за сообщение об опечатке в имени переменной в Conan-рецепте.
  - [Илье Михееву](https://t.me/IlyaMkhv) за сообщение о лишнем/ненужном предупреждении несоответствия файла БД новому размеру.
  - [maxc0d3r](https://gitflic.ru/user/maxc0d3r) for bug reporting and testing.
  - [Алексею Костюку (aka Keller)](https://t.me/keller18306) за сообщения о проблеме копирования на NFS.
@@ -449,7 +704,7 @@ English version [by liar Google](https://libmdbx-dqdkfa-ru.translate.goog/md__ch
    одновременно позволяет работать новому коду обновления GC только по
    самому простому и быстрому пути.
 
-   Тем не менее, при намеренном отключении «Big Foot», либо при работы с БД
+   Тем не менее, при намеренном отключении «Big Foot», либо при работе с БД
    от старых версий движка без «Big Foot», возможны сложные ситуации, когда
    в GC могут огромные списки страниц, которые желательно дробить при
    возвращении неиспользованных переработанных остатков. В таких сценариях
@@ -577,7 +832,7 @@ English version [by liar Google](https://libmdbx-dqdkfa-ru.translate.goog/md__ch
    что существенно уменьшало накладные расходы при старте и завершении вложенных транзакций в сценариях с большим количеством курсоров.
    Однако, была допущена логическая ошибка, вследствие которой отложенная инициализация и затенение выполнялись при использовании dbi-дескрипторов, но не курсора открытого в родительской транзакции.
    В результате, родительские курсоры во вложенных транзакциях могли не затеняться, что приводило к неконсистентному состоянию в случае
-   прерывания/откате вложенной транзакции и в соответствующей таблицы были изменения в рамках прерванной вложенной транзакции.
+   прерывания/откате вложенной транзакции и в соответствующей таблице были изменения в рамках прерванной вложенной транзакции.
    Проблема не реализовывалась в тестовых сценариях и не была замечена при эксплуатации, но была обнаружена при расширении тестов.
    Ошибка присутствует в версиях 0.13.x и последующих, начиная с коммита `e6af7d7c53428ca2892bcbf7eec1c2acee06fd44` от 2023-11-05.
 
@@ -600,9 +855,9 @@ English version [by liar Google](https://libmdbx-dqdkfa-ru.translate.goog/md__ch
    курсоров в читающих и пишущих транзакций стал использоваться общий код.
    Причем за основу, был взят соответствующий фрагмент относящийся к
    пишущим транзакциям, в которых пользователю не позволяется
-   использоваться курсоры для DBI=0 и поэтому эта итераций пропускалась.
+   использоваться курсоры для DBI=0 и поэтому эта итерация пропускалась.
 
-   В результате, при завершении читающих транзакциях, курсоры связанные с
+   В результате, при завершении читающих транзакций, курсоры связанные с
    DBI=0 не завершались должным образом, а при их повторном использовании
    или явном закрытии после завершения читающей транзакции происходило
    обращение к уже освобожденной памяти. Если же такие курсоры
@@ -669,16 +924,16 @@ English version [by liar Google](https://libmdbx-dqdkfa-ru.translate.goog/md__ch
 
 2. Явная дефрагментация БД. В API будет добавлена функция с двумя парами параметров:
     - минимальный (требуемый) объём дефрагментации (уменьшения БД) и минимальное время, которое следует потратить;
-    - максимальный (ограничивающий) объём дефрагментации и максимальной время, которое допустимо потратить.
+    - максимальный (ограничивающий) объём дефрагментации и максимальное время, которое допустимо потратить.
 
     Упрощенно, алгоритмически явная дефрагментация сводится к сканированию b-tree с формированием списка страниц расположенных близко к концу БД, а затем копирование этих страниц в не-используемые, но расположенные ближе к началу БД.
-    В результате, после фиксации дефрагментирующей транзакции оригиналы скопированных страниц становятся не-используемыми, а размер БД может быть уменьшен за счет отсечения ни-используемых страниц в конце используемого пространства.
+    В результате, после фиксации дефрагментирующей транзакции оригиналы скопированных страниц становятся не-используемыми, а размер БД может быть уменьшен за счет отсечения не-используемых страниц в конце используемого пространства.
     Будет реализовано в 0.14.2.
 
 3. Нелинейная переработка GC, без остановки переработки мусора на старом MVCC-снимке используемом долгой транзакцией чтения.
 
     После реализации запланированного, любая длительная читающая транзакция по-прежнему будет удерживать от переработки используемый/читаемый MVCC-снимок данных (все образующие его страницы БД), но позволит перерабатывать все неиспользуемые MVCC-снимки, как до читаемого, так и после.
-    Это позволит устранить [один из основных архитектурных недостатков](https://libmdbx.dqdkfa.ru/intro.html#long-lived-read) унаследованных от LMDB и связанных с ростом размера БД пропорционально объёму производимых изменений данных на фоне долго работающей транзакции чтения.
+    Это позволит устранить [один из основных архитектурных недостатков](https://libmdbx.dqdkfa.ru/docs/en/deep-dive/architecture.html) унаследованных от LMDB и связанных с ростом размера БД пропорционально объёму производимых изменений данных на фоне долго работающей транзакции чтения.
 
     Будет реализовано предположительно в 0.14.3, 0.14.4 или даже в 0.15.x.
     Перенос в 0.15.x оправдан возможностью переноса функционала дефрагментации в stable-ветку, но посмотри как пойдут дела.
