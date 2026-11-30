@@ -131,6 +131,11 @@ package mdbx
 #cgo !windows CFLAGS: -D_GNU_SOURCE -O2 -g -DNDEBUG=1 -std=gnu11 -fvisibility=hidden -ffast-math  -fPIC -pthread -Wno-error=attributes -W -Wall -Wextra -Wpedantic -Wno-deprecated-declarations -Wno-format -Wno-format-security -Wno-implicit-fallthrough -Wno-unused-parameter -Wno-unused-function -Wno-format-extra-args -Wno-missing-field-initializers -Wno-strict-prototypes
 #cgo windows CFLAGS:  -O2 -g -DNDEBUG=1 -std=gnu11 -fvisibility=hidden -ffast-math -fexceptions -fno-common -W -Wno-deprecated-declarations -Wno-bad-function-cast -Wno-cast-function-type -Wall -Wno-format -Wno-format-security -Wno-implicit-fallthrough -Wno-unused-parameter -Wno-unused-function -Wno-format-extra-args -Wno-missing-field-initializers -Wno-strict-prototypes
 
+// libmdbx defaults to System V semaphores on macOS. They inherit the data file
+// mode, so a read-only file gives EACCES, and the small default kern.sysv limits
+// fail any process with more than a few open environments with ENOLCK.
+#cgo darwin CFLAGS: -DMDBX_LOCKING=2001
+
 #cgo windows LDFLAGS: -lntdll
 #cgo !android,linux LDFLAGS: -lrt
 
