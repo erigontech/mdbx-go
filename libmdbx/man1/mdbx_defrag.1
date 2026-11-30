@@ -1,6 +1,6 @@
 .\" Copyright 2015-2026 Leonid Yuriev <leo@yuriev.ru>.
 .\" Copying restrictions apply.  See COPYRIGHT/LICENSE.
-.TH MDBX_DEFRAG 1 "2026-07-07" "MDBX 0.14"
+.TH MDBX_DEFRAG 1 "2026-10-14" "MDBX 0.15"
 .SH NAME
 mdbx_defrag \- MDBX database defragmentation tool
 .SH SYNOPSIS
@@ -27,6 +27,10 @@ mdbx_defrag \- MDBX database defragmentation tool
 .BR \-u ]
 [\c
 .BR \-U ]
+[\c
+.BR \-h ]
+[\c
+.BR \-\-help ]
 .BR \ db_pathname
 .SH DESCRIPTION
 The
@@ -126,6 +130,9 @@ Warm up the database before defragmentation, notifying the OS
 kernel of subsequent access to the database pages, then forcibly
 load ones by sequential access and tries to lock database pages
 in memory.
+.TP
+.BR \-h ", " \-\-help
+Print a usage message and exit.
 .SH DIAGNOSTICS
 Exit status is zero if no errors occur.
 Errors result in a non-zero exit status and

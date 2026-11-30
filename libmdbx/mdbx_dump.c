@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.4-253-g7ef781eb at 2026-11-29T16:17:38+03:00).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -25,32 +25,161 @@
 #define xMDBX_TOOLS /* Avoid using internal ASSERT(), etc */
 #include "mdbx-internals.h"
 
+#ifndef MDBX_TOOLS_COMMON_H
+#define MDBX_TOOLS_COMMON_H
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
+#if IS_WINDOWS
+
+/* Bit of madness for Windows console */
+#ifndef mdbx_strerror
+#define mdbx_strerror mdbx_strerror_ANSI2OEM
+#define mdbx_strerror_r mdbx_strerror_r_ANSI2OEM
+#endif
+
+static volatile BOOL user_break;
+static BOOL WINAPI ConsoleBreakHandlerRoutine(DWORD dwCtrlType) {
+  (void)dwCtrlType;
+  user_break = user_break ? 2 : 1;
+  return true;
+}
+
+static inline void tool_break_setup(void) { SetConsoleCtrlHandler(ConsoleBreakHandlerRoutine, true); }
+
+#else /* !IS_WINDOWS */
+
+static volatile sig_atomic_t user_break;
+static void signal_handler(int sig) {
+  (void)sig;
+  user_break = user_break ? 2 : 1;
+}
+
+static inline void tool_break_setup(void) {
+#ifdef SIGPIPE
+  signal(SIGPIPE, signal_handler);
+#endif
+#ifdef SIGHUP
+  signal(SIGHUP, signal_handler);
+#endif
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
+}
+
+#endif /* IS_WINDOWS */
+
+/* Returns true if `-h` or `--help` was requested in the command line before
+ * the first positional argument, while honoring the options that consume an
+ * argument (per `optstring`), so e.g. `-s --help` is NOT treated as a help
+ * request. The scan stops at the first positional like getopt() does: a `-h`
+ * after a positional is an extra operand for getopt to reject, not a help
+ * request (chk-interrupt-exit-code). */
+static inline bool tool_help_requested(int argc, char *const argv[], const char *optstring) {
+  bool consume_next = false;
+  for (int i = 1; i < argc; ++i) {
+    if (consume_next) {
+      consume_next = false;
+      continue;
+    }
+    const char *const arg = argv[i];
+    if (arg[0] != '-' || arg[1] == '\0')
+      break; /* the first positional: getopt stops here, so must the scan */
+    if (strcmp(arg, "--") == 0)
+      break; /* end of options */
+    if (strcmp(arg, "--help") == 0)
+      return true;
+    if (arg[1] == '-')
+      continue; /* some other long option, let getopt handle it */
+    for (size_t j = 1; arg[j] != '\0'; ++j) {
+      const char opt = arg[j];
+      if (opt == 'h')
+        return true;
+      const char *const optdef = strchr(optstring, opt);
+      if (!optdef)
+        break; /* unknown option, getopt will report it */
+      if (optdef[1] == ':') {
+        if (arg[j + 1] != '\0')
+          break; /* the rest of the cluster is the option argument */
+        consume_next = true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/* Whether a name contains control characters (a table name may contain any
+ * byte except NUL; when emitted raw into a dump stream it could break the
+ * format or reroute data, and when printed to a terminal it could leak
+ * escape sequences). */
+MDBX_MAYBE_UNUSED static inline bool tool_name_has_control(const char *name) {
+  for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+    if (*p < 0x20 || *p == 0x7f)
+      return true;
+  return false;
+}
+
+MDBX_MAYBE_UNUSED static inline bool tool_data_has_control(const void *data, size_t size) {
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < size; ++i)
+    if (p[i] < 0x20 || p[i] == 0x7f)
+      return true;
+  return false;
+}
+
+/* Print a name replacing control characters with '?', so that no control or
+ * escape sequences leak into a terminal or into a dump stream. */
+MDBX_MAYBE_UNUSED static inline void tool_print_sanitized(const void *data, size_t size) {
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < size; ++i)
+    putchar((p[i] < 0x20 || p[i] == 0x7f) ? '?' : p[i]);
+}
+
+/* Uniform version banner (as printed by the `-V` option of each tool). */
+static inline void tool_version_print(const char *tool) {
+  printf("mdbx_%s version %d.%d.%d.%d\n"
+         " - source: %s %s, commit %s, tree %s\n"
+         " - anchor: %s\n"
+         " - build: %s for %s by %s\n"
+         " - flags: %s\n"
+         " - options: %s\n",
+         tool, mdbx_version.major, mdbx_version.minor, mdbx_version.patch, mdbx_version.tweak,
+         mdbx_version.git.describe, mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree,
+         mdbx_sourcery_anchor, mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags,
+         mdbx_build.options);
+}
+
+/* Default logger shared by the tools that do not need custom formatting. */
+MDBX_MAYBE_UNUSED static inline void tool_logger_default(MDBX_log_level_t level, const char *function, int line,
+                                                         const char *fmt, va_list args) {
+  static const char *const prefixes[] = {
+      "!!!fatal: ", // 0 fatal
+      " ! ",        // 1 error
+      " ~ ",        // 2 warning
+      "   ",        // 3 notice
+      "   //",      // 4 verbose
+  };
+  if (!fmt)
+    return;
+  if (level >= 0 && level < MDBX_LOG_DEBUG) {
+    if (function && line && (size_t)level < ARRAY_LENGTH(prefixes))
+      fprintf(stderr, "%s", prefixes[level]);
+    vfprintf(stderr, fmt, args);
+  }
+}
+
+#endif /* MDBX_TOOLS_COMMON_H */
 #include <ctype.h>
 
 #if IS_WINDOWS
 
 /* Bit of madness for Windows console */
-#define mdbx_strerror mdbx_strerror_ANSI2OEM
-#define mdbx_strerror_r mdbx_strerror_r_ANSI2OEM
 
 #include "mdbx-wingetopt.h"
 
-static volatile BOOL user_break;
-static BOOL WINAPI ConsoleBreakHandlerRoutine(DWORD dwCtrlType) {
-  (void)dwCtrlType;
-  user_break = true;
-  return true;
-}
-
-#else /* WINDOWS */
-
-static volatile sig_atomic_t user_break;
-static void signal_handler(int sig) {
-  (void)sig;
-  user_break = 1;
-}
-
-#endif /* !WINDOWS */
+#endif /* WINDOWS */
 
 #define PRINT 1
 #define GLOBAL 2
@@ -94,25 +223,6 @@ static const char *prog;
 static void error(const char *func, int rc) {
   if (!quiet)
     fprintf(stderr, "%s: %s() error %d %s\n", prog, func, rc, mdbx_strerror(rc));
-}
-
-/* Whether a name contains control characters (a table name may contain any
- * byte except NUL; when emitted raw into a dump stream it could break the
- * format or reroute data, and when printed to a terminal it could leak
- * escape sequences). */
-static bool tool_name_has_control(const char *name) {
-  for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
-    if (*p < 0x20 || *p == 0x7f)
-      return true;
-  return false;
-}
-
-/* Print a name replacing control characters with '?', so that no control or
- * escape sequences leak into a terminal or into a dump stream. */
-static void tool_print_sanitized(const void *data, size_t size) {
-  const unsigned char *p = (const unsigned char *)data;
-  for (size_t i = 0; i < size; ++i)
-    putchar((p[i] < 0x20 || p[i] == 0x7f) ? '?' : p[i]);
 }
 
 /* Dump in BDB-compatible format */
@@ -210,7 +320,7 @@ static int dump_tbl(MDBX_txn *txn, MDBX_dbi dbi, char *name, const char *const *
       /* the records of named tables are dumped as their own sections */
       bool skipped = false;
       for (unsigned i = 0; i < skip_count; ++i) {
-        if (key.iov_len == strlen(skip_names[i]) && memcmp(key.iov_base, skip_names[i], key.iov_len) == 0) {
+        if (key.iov_len == strlen(skip_names[i]) && memcmp_checklen(key.iov_base, skip_names[i], key.iov_len) == 0) {
           skipped = true;
           break;
         }
@@ -245,10 +355,10 @@ static int dump_tbl(MDBX_txn *txn, MDBX_dbi dbi, char *name, const char *const *
   return rc;
 }
 
-static void usage(void) {
-  fprintf(stderr,
+static void usage_msg(FILE *out) {
+  fprintf(out,
           "usage: %s "
-          "[-V] [-q] [-c] [-f file] [-l] [-p] [-r] [-a|-s table] [-u|U] "
+          "[-V] [-q] [-c] [-f file] [-l] [-p] [-r] [-a|-s table] [-u|U] [-h|--help] "
           "dbpath\n"
           "  -V\t\tprint version and exit\n"
           "  -q\t\tbe quiet\n"
@@ -262,28 +372,23 @@ static void usage(void) {
           "  -s name\tdump only the specified named table\n"
           "  -u\t\twarmup database before dumping\n"
           "  -U\t\twarmup and try lock database pages in memory before dumping\n"
-          "  \t\tby default dump only the main DB\n",
+          "  \t\tby default dump only the main DB\n"
+          "  -h|--help\tprint this usage message and exit\n",
           prog);
+}
+
+static void usage(void) {
+  usage_msg(stderr);
   exit(EXIT_FAILURE);
 }
 
-static void logger(MDBX_log_level_t level, const char *function, int line, const char *fmt, va_list args) {
-  static const char *const prefixes[] = {
-      "!!!fatal: ", // 0 fatal
-      " ! ",        // 1 error
-      " ~ ",        // 2 warning
-      "   ",        // 3 notice
-      "   //",      // 4 verbose
-  };
-  if (level >= 0 && level < MDBX_LOG_DEBUG) {
-    if (function && line && (size_t)level < ARRAY_LENGTH(prefixes))
-      fprintf(stderr, "%s", prefixes[level]);
-    vfprintf(stderr, fmt, args);
-  }
+static void help(void) {
+  usage_msg(stdout);
+  exit(EXIT_SUCCESS);
 }
 
 static int equal_or_greater(const MDBX_val *a, const MDBX_val *b) {
-  return (a->iov_len == b->iov_len && memcmp(a->iov_base, b->iov_base, a->iov_len) == 0) ? 0 : 1;
+  return (a->iov_len == b->iov_len && memcmp_checklen(a->iov_base, b->iov_base, a->iov_len) == 0) ? 0 : 1;
 }
 
 int main(int argc, char *argv[]) {
@@ -303,6 +408,9 @@ int main(int argc, char *argv[]) {
   if (argc < 2)
     usage();
 
+  if (tool_help_requested(argc, argv, "uUaf:lnps:Vrcqh"))
+    help();
+
   while ((i = getopt(argc, argv,
                      "uU"
                      "a"
@@ -314,18 +422,14 @@ int main(int argc, char *argv[]) {
                      "V"
                      "r"
                      "c"
-                     "q")) != EOF) {
+                     "q"
+                     "h")) != EOF) {
     switch (i) {
+    case 'h':
+      help();
+      break;
     case 'V':
-      printf("mdbx_dump version %d.%d.%d.%d\n"
-             " - source: %s %s, commit %s, tree %s\n"
-             " - anchor: %s\n"
-             " - build: %s for %s by %s\n"
-             " - flags: %s\n"
-             " - options: %s\n",
-             mdbx_version.major, mdbx_version.minor, mdbx_version.patch, mdbx_version.tweak, mdbx_version.git.describe,
-             mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree, mdbx_sourcery_anchor,
-             mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags, mdbx_build.options);
+      tool_version_print("dump");
       return EXIT_SUCCESS;
     case 'l':
       list = true;
@@ -381,25 +485,14 @@ int main(int argc, char *argv[]) {
     }
   }
 
-#if IS_WINDOWS
-  SetConsoleCtrlHandler(ConsoleBreakHandlerRoutine, true);
-#else
-#ifdef SIGPIPE
-  signal(SIGPIPE, signal_handler);
-#endif
-#ifdef SIGHUP
-  signal(SIGHUP, signal_handler);
-#endif
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
-#endif /* !WINDOWS */
+  tool_break_setup();
 
   envname = argv[optind];
   if (!quiet) {
     fprintf(stderr, "mdbx_dump %s (%s, T-%s)\nRunning for %s...\n", mdbx_version.git.describe,
             mdbx_version.git.datetime, mdbx_version.git.tree, envname);
     fflush(nullptr);
-    mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, logger);
+    mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, tool_logger_default);
   }
 
   err = mdbx_env_create(&env);
@@ -462,7 +555,7 @@ int main(int argc, char *argv[]) {
     int count = 0;
     MDBX_val key;
     /* The named tables' records are dumped as their own sections below, so
-     * the trailing main-table section must skip them (issue #385). */
+     * the trailing main-table section must skip them. */
     char **table_names = nullptr;
     unsigned n_table_names = 0;
     while (MDBX_SUCCESS == (err = mdbx_cursor_get(cursor, &key, nullptr, MDBX_NEXT_NODUP))) {
@@ -480,7 +573,7 @@ int main(int argc, char *argv[]) {
       }
 
       buf4free = subname;
-      memcpy(subname, key.iov_base, key.iov_len);
+      memcpy_checklen(subname, key.iov_base, key.iov_len);
       subname[key.iov_len] = '\0';
 
       MDBX_dbi sub_dbi;
@@ -546,7 +639,7 @@ int main(int argc, char *argv[]) {
     /* The plain main-table records are dumped as a trailing section with an
      * explicitly empty `database=` value, which names the main table (see the
      * `database=` handling in mdbx_load); the named-table records are skipped
-     * here as they belong to the tables' own sections above (issue #385). */
+     * here as they belong to the tables' own sections above. */
     if (!list && have_raw && (err == MDBX_SUCCESS || err == MDBX_NOTFOUND)) {
       /* name = nullptr: the section carries no `database=` line, so mdbx_load
        * (which resets the name at every section header) restores the records

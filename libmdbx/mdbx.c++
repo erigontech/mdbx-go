@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.4-253-g7ef781eb at 2026-11-29T16:17:38+03:00).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -26,12 +26,35 @@
 
 #include "mdbx-internals.h"
 
+#if IS_WINDOWS
+/* The POSIX errno/E*-macros poison (the dev-tree tripwire against using
+ * POSIX codes outside OSAL) is pushed HERE, in the library-internal entry
+ * header, and NOT in essentials.h: essentials is also included by the
+ * library's consumers (tests, tools, examples) together with the STL and
+ * other non-library headers, which the poison would break. Everything
+ * that includes internals.h is library code, for which the poison is
+ * intended; a consumer-side unit (e.g. the C++ API in mdbx.c++ or a
+ * white-box test) pops the macros right before its non-library headers.
+ * The amalgamated (dist) sources carry no poison at all: the dist rules
+ * strip the push/pop include lines. */
+#endif /* Windows */
+
 #ifdef _MSC_VER
 #pragma warning(push, 1)
 #if _MSC_VER > 1913
 #pragma warning(disable : 5054) /* deprecated between enumerations of different types */
 #endif
 #endif /* MSVC */
+
+#if MDBX_LOCKING == MDBX_LOCKING_SYSV
+#define MDBX_SYSVFTOK_SIGN_CHUNKS 6 /* ftok extended signature */
+typedef struct mdbx_ftok {
+  key_t key;
+  /* Extra semaphores whose semval holds the database signature, so a key
+   * collision with another database's live set can be detected. */
+  unsigned short signature[MDBX_SYSVFTOK_SIGN_CHUNKS];
+} mdbx_ftok_t;
+#endif /* MDBX_LOCKING_SYSV */
 
 typedef struct dp dp_t;
 typedef struct dpl dpl_t;
@@ -144,7 +167,7 @@ MDBX_MAYBE_UNUSED static inline void *bcopy_4(void *const __restrict dst, const 
 
 MDBX_MAYBE_UNUSED static inline void *bcopy_8(void *const __restrict dst, const void *const __restrict src) {
   uint8_t *__restrict d = (uint8_t *)dst;
-  const uint8_t *__restrict s = (uint8_t *)src;
+  const uint8_t *__restrict s = (const uint8_t *)src;
   d[0] = s[0];
   d[1] = s[1];
   d[2] = s[2];
@@ -154,6 +177,11 @@ MDBX_MAYBE_UNUSED static inline void *bcopy_8(void *const __restrict dst, const 
   d[6] = s[6];
   d[7] = s[7];
   return d;
+}
+
+MDBX_MAYBE_UNUSED static inline void *bcopy_16(void *const __restrict dst, const void *const __restrict src) {
+  bcopy_8(dst, src);
+  return bcopy_8((uint8_t *)dst + 8, (const uint8_t *)src + 8);
 }
 
 MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline uint16_t unaligned_peek_u16(const size_t expected_alignment,
@@ -313,134 +341,6 @@ MDBX_MAYBE_UNUSED static inline void poke_pgno(void *const __restrict ptr, const
     memcpy(ptr, &pgno, sizeof(pgno));
 }
 
-#if IS_WINDOWS
-
-typedef union osal_srwlock {
-  __anonymous_struct_extension__ struct {
-    long volatile readerCount;
-    long volatile writerCount;
-  };
-  RTL_SRWLOCK native;
-} osal_srwlock_t;
-
-typedef void(WINAPI *osal_srwlock_t_function)(osal_srwlock_t *);
-typedef BOOLEAN(WINAPI *osal_srwlock_t_try_function)(osal_srwlock_t *);
-
-#if _WIN32_WINNT < 0x0600 /* prior to Windows Vista */
-typedef enum _FILE_INFO_BY_HANDLE_CLASS {
-  FileBasicInfo,
-  FileStandardInfo,
-  FileNameInfo,
-  FileRenameInfo,
-  FileDispositionInfo,
-  FileAllocationInfo,
-  FileEndOfFileInfo,
-  FileStreamInfo,
-  FileCompressionInfo,
-  FileAttributeTagInfo,
-  FileIdBothDirectoryInfo,
-  FileIdBothDirectoryRestartInfo,
-  FileIoPriorityHintInfo,
-  FileRemoteProtocolInfo,
-  MaximumFileInfoByHandleClass
-} FILE_INFO_BY_HANDLE_CLASS,
-    *PFILE_INFO_BY_HANDLE_CLASS;
-
-typedef struct _FILE_END_OF_FILE_INFO {
-  LARGE_INTEGER EndOfFile;
-} FILE_END_OF_FILE_INFO, *PFILE_END_OF_FILE_INFO;
-
-#define REMOTE_PROTOCOL_INFO_FLAG_LOOPBACK 0x00000001
-#define REMOTE_PROTOCOL_INFO_FLAG_OFFLINE 0x00000002
-
-typedef struct _FILE_REMOTE_PROTOCOL_INFO {
-  USHORT StructureVersion;
-  USHORT StructureSize;
-  DWORD Protocol;
-  USHORT ProtocolMajorVersion;
-  USHORT ProtocolMinorVersion;
-  USHORT ProtocolRevision;
-  USHORT Reserved;
-  DWORD Flags;
-  struct {
-    DWORD Reserved[8];
-  } GenericReserved;
-  struct {
-    DWORD Reserved[16];
-  } ProtocolSpecificReserved;
-} FILE_REMOTE_PROTOCOL_INFO, *PFILE_REMOTE_PROTOCOL_INFO;
-
-#endif /* _WIN32_WINNT < 0x0600 (prior to Windows Vista) */
-
-typedef BOOL(WINAPI *MDBX_GetFileInformationByHandleEx)(_In_ HANDLE hFile,
-                                                        _In_ FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
-                                                        _Out_ LPVOID lpFileInformation, _In_ DWORD dwBufferSize);
-
-typedef BOOL(WINAPI *MDBX_GetVolumeInformationByHandleW)(
-    _In_ HANDLE hFile, _Out_opt_ LPWSTR lpVolumeNameBuffer, _In_ DWORD nVolumeNameSize,
-    _Out_opt_ LPDWORD lpVolumeSerialNumber, _Out_opt_ LPDWORD lpMaximumComponentLength,
-    _Out_opt_ LPDWORD lpFileSystemFlags, _Out_opt_ LPWSTR lpFileSystemNameBuffer, _In_ DWORD nFileSystemNameSize);
-
-typedef DWORD(WINAPI *MDBX_GetFinalPathNameByHandleW)(_In_ HANDLE hFile, _Out_ LPWSTR lpszFilePath,
-                                                      _In_ DWORD cchFilePath, _In_ DWORD dwFlags);
-
-typedef BOOL(WINAPI *MDBX_SetFileInformationByHandle)(_In_ HANDLE hFile,
-                                                      _In_ FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
-                                                      _Out_ LPVOID lpFileInformation, _In_ DWORD dwBufferSize);
-
-typedef NTSTATUS(NTAPI *MDBX_NtFsControlFile)(IN HANDLE FileHandle, IN OUT HANDLE Event,
-                                              IN OUT PVOID /* PIO_APC_ROUTINE */ ApcRoutine, IN OUT PVOID ApcContext,
-                                              OUT PIO_STATUS_BLOCK IoStatusBlock, IN ULONG FsControlCode,
-                                              IN OUT PVOID InputBuffer, IN ULONG InputBufferLength,
-                                              OUT OPTIONAL PVOID OutputBuffer, IN ULONG OutputBufferLength);
-
-typedef uint64_t(WINAPI *MDBX_GetTickCount64)(void);
-
-#if !defined(_WIN32_WINNT_WIN8) || _WIN32_WINNT < _WIN32_WINNT_WIN8
-typedef struct _WIN32_MEMORY_RANGE_ENTRY {
-  PVOID VirtualAddress;
-  SIZE_T NumberOfBytes;
-} WIN32_MEMORY_RANGE_ENTRY, *PWIN32_MEMORY_RANGE_ENTRY;
-#endif /* Windows 8.x */
-
-typedef BOOL(WINAPI *MDBX_PrefetchVirtualMemory)(HANDLE hProcess, ULONG_PTR NumberOfEntries,
-                                                 PWIN32_MEMORY_RANGE_ENTRY VirtualAddresses, ULONG Flags);
-
-typedef enum _SECTION_INHERIT { ViewShare = 1, ViewUnmap = 2 } SECTION_INHERIT;
-
-typedef NTSTATUS(NTAPI *MDBX_NtExtendSection)(IN HANDLE SectionHandle, IN PLARGE_INTEGER NewSectionSize);
-
-typedef LSTATUS(WINAPI *MDBX_RegGetValueA)(HKEY hkey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType,
-                                           PVOID pvData, LPDWORD pcbData);
-
-typedef long(WINAPI *MDBX_CoCreateGuid)(bin128_t *guid);
-
-NTSYSAPI ULONG RtlRandomEx(PULONG Seed);
-
-typedef BOOL(WINAPI *MDBX_SetFileIoOverlappedRange)(HANDLE FileHandle, PUCHAR OverlappedRangeStart, ULONG Length);
-
-struct libmdbx_imports {
-  osal_srwlock_t_function srwl_Init;
-  osal_srwlock_t_function srwl_AcquireShared;
-  osal_srwlock_t_function srwl_ReleaseShared;
-  osal_srwlock_t_function srwl_AcquireExclusive;
-  osal_srwlock_t_function srwl_ReleaseExclusive;
-  osal_srwlock_t_try_function srwl_TryAcquireExclusive;
-  MDBX_NtExtendSection NtExtendSection;
-  MDBX_GetFileInformationByHandleEx GetFileInformationByHandleEx;
-  MDBX_GetVolumeInformationByHandleW GetVolumeInformationByHandleW;
-  MDBX_GetFinalPathNameByHandleW GetFinalPathNameByHandleW;
-  MDBX_SetFileInformationByHandle SetFileInformationByHandle;
-  MDBX_NtFsControlFile NtFsControlFile;
-  MDBX_PrefetchVirtualMemory PrefetchVirtualMemory;
-  MDBX_GetTickCount64 GetTickCount64;
-  MDBX_RegGetValueA RegGetValueA;
-  MDBX_SetFileIoOverlappedRange SetFileIoOverlappedRange;
-  MDBX_CoCreateGuid CoCreateGuid;
-};
-
-#endif /* Windows */
-
 enum signatures {
   env_signature = INT32_C(0x1A899641),
   txn_signature = INT32_C(0x13D53A31),
@@ -566,13 +466,13 @@ enum txn_flags {
   txn_unmap_or_move_allowed = txn_unmap_allowed | txn_mapmove_allowed,
   txn_ro_nested = UINT32_C(0x1000),
   txn_ro_both = txn_ro_flat | txn_ro_nested,
-  txn_ro_begin_flags = MDBX_TXN_RDONLY | MDBX_TXN_RDONLY_PREPARE,
-  txn_rw_begin_flags = MDBX_TXN_NOMETASYNC | MDBX_TXN_NOSYNC | MDBX_TXN_TRY,
-  txn_rw_already_locked = MDBX_TXN_RDONLY_PREPARE & ~MDBX_TXN_RDONLY,
   txn_gc_drained = UINT32_C(0x02000000) /* GC was depleted up to oldest reader */,
   txn_nipped = UINT32_C(0x04000000),
   txn_may_have_cursors = UINT32_C(0x08000000),
   txn_remap_locked = UINT32_C(0x20000000),
+  txn_ro_begin_flags = MDBX_TXN_RDONLY | MDBX_TXN_RDONLY_PREPARE,
+  txn_rw_begin_flags = MDBX_TXN_NOMETASYNC | MDBX_TXN_NOSYNC | MDBX_TXN_TRY,
+  txn_rw_already_locked = MDBX_TXN_RDONLY_PREPARE & ~MDBX_TXN_RDONLY,
   txn_mresize_flags = txn_shrink_allowed | txn_unmap_allowed | txn_mapmove_allowed | txn_remap_locked,
   txn_state_flags = MDBX_TXN_FINISHED | MDBX_TXN_ERROR | MDBX_TXN_DIRTY | MDBX_TXN_SPILLS | MDBX_TXN_HAS_CHILD |
                     MDBX_TXN_INVALID | txn_gc_drained
@@ -638,9 +538,9 @@ struct MDBX_txn {
       reader_slot_t *slot;
       /* The mapped database body base as seen by this transaction: saved at
        * start, checked at unpark to detect a mapping move while parked, when
-       * the held pointers become stale (issue #315). The per-transaction
+       * the held pointers become stale. The per-transaction
        * base for forming page addresses is the subject of the refactoring
-       * (issue #424). */
+       *. */
       void *base;
     } ro;
     struct {
@@ -653,14 +553,12 @@ struct MDBX_txn {
         rkl_t comeback;    /* The list of ids of records returned into GC during commit, etc */
       } gc;
       bool prefault_write_activated;
-#if MDBX_ENABLE_REFUND
       /* Loose-refund waterline: the topmost extent of the loose pages list
        * (max loose pgno + 2) since the last refund. A waterline above
        * the first_unallocated edge means there are loose pages at/near
        * the edge which refund_loose() may return to shrink the geometry.
        * Consulted by txn_refund() and gc_alloc_single(). */
       pgno_t loose_refund_wl;
-#endif /* MDBX_ENABLE_REFUND */
       /* a sequence to spilling dirty page with LRU policy */
       unsigned dirtylru;
       /* dirtylist room: Dirty array size - dirty pages visible to this txn.
@@ -834,11 +732,11 @@ enum env_flags {
   /* A flag for checking any non-synchronous mode. The MDBX_SAFE_NOSYNC bit is sufficient here,
    * since it is included in MDBX_UTTERLY_NOSYNC. */
   ENV_UNSYNC = MDBX_SAFE_NOSYNC,
-  /* The lazy (non-durable) mode flags recorded in lck->envmode. */
-  ENV_LAZY_MODE_FLAGS = MDBX_SAFE_NOSYNC | MDBX_UTTERLY_NOSYNC | MDBX_NOMETASYNC,
+  /* The (non-)durability mode flags recorded in lck->envmode. */
+  ENV_DURABILITY_FLAGS = MDBX_SAFE_NOSYNC | MDBX_UTTERLY_NOSYNC | MDBX_NOMETASYNC,
   /* The mode flags recorded in lck->envmode by the first process
    * that opened the database for writing. */
-  ENV_MODE_FLAGS = ENV_LAZY_MODE_FLAGS | MDBX_LIFORECLAIM | MDBX_NORDAHEAD | MDBX_RDONLY | MDBX_WRITEMAP
+  ENV_MODE_FLAGS = ENV_DURABILITY_FLAGS | MDBX_LIFORECLAIM | MDBX_NORDAHEAD | MDBX_RDONLY | MDBX_WRITEMAP
 };
 
 /* The database environment. */
@@ -904,7 +802,7 @@ struct MDBX_env {
     uint16_t split_reserve_dot16;
     /* Minimal period between attempts to shrink the datafile, in monotonic
      * units (see osal_monotime()); zero means no throttling. Affects the
-     * current process only (issue #170). */
+     * current process only. */
     uint64_t shrink_retry_period;
 #if !IS_WINDOWS
     unsigned writethrough_threshold;
@@ -943,9 +841,9 @@ struct MDBX_env {
   } geo_in_bytes;
 
 #if MDBX_LOCKING == MDBX_LOCKING_SYSV
-  union {
-    key_t key;
+  struct {
     int semid;
+    mdbx_ftok_t ft;
   } me_sysv_ipc;
 #endif /* MDBX_LOCKING == MDBX_LOCKING_SYSV */
   bool incore;
@@ -983,12 +881,12 @@ struct MDBX_env {
 
 #if IS_WINDOWS
   /* Monotonic timestamp of the last datafile-shrink attempt, for the
-   * per-process throttling of shrink-through-un-map (issue #170). Kept here
+   * per-process throttling of shrink-through-un-map. Kept here
    * (a per-process field) rather than in the shared lck_t, so no lock-file
    * format/version change is required. */
   uint64_t shrink_last_attempt;
   osal_srwlock_t remap_lock;
-  /* Leaf lock serializing concurrent resizers (issue #154). remap_lock is now
+  /* Leaf lock serializing concurrent resizers. remap_lock is now
    * taken shared for a plain grow, so two growers (a read txn noticing the file
    * grew by another process, and the writer growing it) could otherwise mutate
    * env->dxb_mmap and call NtExtendSection() concurrently. This mutex makes
@@ -1085,8 +983,6 @@ MDBX_MAYBE_UNUSED static void static_checks(void) {
 }
 #endif /* Disabled for MSVC 19.0 (VisualStudio 2015) */
 
-/******************************************************************************/
-
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif /* MSVC */
@@ -1104,6 +1000,9 @@ MDBX_MAYBE_UNUSED static void static_checks(void) {
 #define _SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING
 #endif /* #define _SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING */
 #endif /* _MSC_VER */
+
+#if IS_WINDOWS
+#endif /* Windows */
 
 #include "mdbx.h++"
 
@@ -2459,7 +2358,7 @@ env_managed &env_managed::operator=(env_managed &&other) noexcept {
       MDBX_CXX20_UNLIKELY {
         assert(handle_ != other.handle_);
         /* best-effort release: never throw from a noexcept move-assignment
-         * (issue #60) */
+         * */
         (void)::mdbx_env_close(handle_);
       }
     inherited::operator=(static_cast<env &&>(std::move(other)));
@@ -2469,7 +2368,7 @@ env_managed &env_managed::operator=(env_managed &&other) noexcept {
 
 __cold env_managed::~env_managed() {
   if (MDBX_UNLIKELY(handle_))
-    /* best-effort release: never throw from a destructor (issue #60) */
+    /* best-effort release: never throw from a destructor */
     (void)::mdbx_env_close(handle_);
 }
 
@@ -2482,7 +2381,7 @@ __cold void env_managed::close(bool dont_sync) {
     return;
   case MDBX_BUSY:
     /* the environment is not released on MDBX_BUSY: keep the handle valid
-     * so a retry from the owner thread is possible (issue #60) */
+     * so a retry from the owner thread is possible */
     MDBX_CXX20_UNLIKELY rc.throw_exception();
     return;
   case MDBX_SUCCESS:
@@ -2492,7 +2391,7 @@ __cold void env_managed::close(bool dont_sync) {
     /* mdbx_env_close_ex() releases the environment on every path after the
      * signature CAS, including error returns from sync/fstat or env_close():
      * null the handle before throwing to keep the destructor from re-entering
-     * the freed object (issue #60) */
+     * the freed object */
     MDBX_CXX20_UNLIKELY handle_ = nullptr;
     MDBX_CXX20_UNLIKELY rc.throw_exception();
   }
@@ -2630,7 +2529,7 @@ cursor_managed &cursor_managed::operator=(cursor_managed &&other) noexcept {
       MDBX_CXX20_UNLIKELY {
         assert(handle_ != other.handle_);
         /* best-effort release: never throw from a noexcept move-assignment
-         * (issue #60) */
+         * */
         (void)::mdbx_cursor_close2(handle_);
       }
     inherited::operator=(static_cast<cursor &&>(std::move(other)));
@@ -2640,7 +2539,7 @@ cursor_managed &cursor_managed::operator=(cursor_managed &&other) noexcept {
 
 cursor_managed::~cursor_managed() {
   if (handle_)
-    /* best-effort release: never throw from a destructor (issue #60) */
+    /* best-effort release: never throw from a destructor */
     (void)::mdbx_cursor_close2(handle_);
 }
 
@@ -2663,7 +2562,7 @@ txn_managed &txn_managed::operator=(txn_managed &&other) noexcept {
       MDBX_CXX20_UNLIKELY {
         assert(handle_ != other.handle_);
         /* best-effort release: never throw from a noexcept move-assignment
-         * (issue #60) */
+         * */
         (void)::mdbx_txn_abort(handle_);
       }
     inherited::operator=(static_cast<txn &&>(std::move(other)));
@@ -2673,7 +2572,7 @@ txn_managed &txn_managed::operator=(txn_managed &&other) noexcept {
 
 txn_managed::~txn_managed() {
   if (MDBX_UNLIKELY(handle_))
-    /* best-effort release: never throw from a destructor (issue #60) */
+    /* best-effort release: never throw from a destructor */
     (void)::mdbx_txn_abort(handle_);
 }
 

@@ -1,4 +1,4 @@
-﻿/// This file is part of the libmdbx amalgamated source code (v0.14.4-253-g7ef781eb at 2026-11-29T16:17:38+03:00).
+﻿/// This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
 /// \file mdbx.h++
 /// \brief The libmdbx C++ API header file.
 ///
@@ -1599,7 +1599,7 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
   /// fills in on return from `txn::insert_reserve()`,
   /// `txn::upsert_reserve()` and friends.
   /// \details Since a null pointer with a non-zero length is rejected by the
-  /// ordinary \ref slice() constructor and `assign()` (issue #142), this
+  /// ordinary \ref slice() constructor and `assign()`, this
   /// explicit factory is the only way to spell the reserve form; it builds the
   /// blank via the special private constructor (like \ref invalid()) but still
   /// validates `length` against \ref MDBX_MAXDATASIZE, so an oversize request
@@ -1631,7 +1631,7 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
   /// \brief Non-throwing counterpart of `as_pod()`: returns `std::nullopt`
   /// when the slice length does not exactly match `sizeof(POD)`.
   /// \note The returned object is a copy of the referenced bytes, so the slice
-  /// need not outlive the result (issue #144).
+  /// need not outlive the result.
   /// \returns The object of type `POD` or `std::nullopt` on a size mismatch.
   template <typename POD> MDBX_CXX14_CONSTEXPR ::std::optional<POD> try_as_pod() const {
     static_assert(::std::is_standard_layout<POD>::value && !::std::is_pointer<POD>::value,
@@ -3681,7 +3681,7 @@ public:
   /// \returns A reference to this instance.
   buffer &assign(const void *ptr, size_t bytes, bool make_reference = false) {
     /* assign_freestanding() would memcpy from `ptr` before any slice guard can
-     * fire, so reject a null pointer with a non-zero length up front (issue #142). */
+     * fire, so reject a null pointer with a non-zero length up front. */
     if (MDBX_UNLIKELY(ptr == nullptr))
       MDBX_CXX20_UNLIKELY check_nullptr_length(bytes);
     return make_reference ? assign_reference(ptr, bytes) : assign_freestanding(ptr, bytes);
@@ -3817,7 +3817,7 @@ public:
   /// \returns A reference to this instance.
   template <class CHAR, class T> buffer &operator=(const ::std::basic_string_view<CHAR, T> &view) {
     /* assigning a string_view copies the bytes into owned storage, so this
-     * allocates and must be allowed to throw on out-of-memory (issue #78) */
+     * allocates and must be allowed to throw on out-of-memory */
     return assign(inherited(view));
   }
 
@@ -4812,7 +4812,7 @@ public:
   /// since the environment is non-owning.
   inline ~env() noexcept;
   /* Slicing an owning env_managed temporary into the base handle would drop
-   * ownership and never close the environment (issue #77), so these exact-match
+   * ownership and never close the environment, so these exact-match
    * overloads turn `mdbx::env e = mdbx::env_managed(...);` into a compile error,
    * while a non-owning view of an env_managed lvalue is still allowed. */
   env(env_managed &&) = delete;
@@ -4959,7 +4959,7 @@ public:
     /// resulting geometry is applied via \ref env::set_geometry(), which
     /// throws \ref mdbx::error on any invalid/inapplicable value (e.g. a size
     /// below the current file size or a late call after open), so configuration
-    /// errors are never silently swallowed (issue #143).
+    /// errors are never silently swallowed.
     /// \param size_lower  The `size_lower` argument.
     /// \param size_now  The `size_now` argument.
     /// \param size_upper  The `size_upper` argument.
@@ -5018,18 +5018,26 @@ public:
     whole_fragile               ///< \copydoc MDBX_UTTERLY_NOSYNC
   };
 
-  /* Backward-compatibility aliases: before the mode/durability enums became
-   * scoped (`enum class`), their enumerators leaked into `env::`. Keep them
-   * usable via static constants so that existing client code (and tests)
-   * written against the unscoped form keeps compiling and migrates smoothly. */
-  static constexpr mode readonly = mode::readonly;
-  static constexpr mode write_file_io = mode::write_file_io;
-  static constexpr mode write_mapped_io = mode::write_mapped_io;
-  static constexpr mode nested_transactions = mode::nested_transactions;
-  static constexpr durability robust_synchronous = durability::robust_synchronous;
-  static constexpr durability half_synchronous_weak_last = durability::half_synchronous_weak_last;
-  static constexpr durability lazy_weak_tail = durability::lazy_weak_tail;
-  static constexpr durability whole_fragile = durability::whole_fragile;
+  /* Deprecated backward-compatibility aliases: before the mode/durability enums
+   * became scoped (`enum class`), their enumerators leaked into `env::`.
+   * They are kept as deprecated static constants so existing code compiles,
+   * but new code should use the scoped form `env::mode::...`/`env::durability::...`. */
+  [[deprecated("use mdbx::env::mode::readonly instead")]] static constexpr mode readonly = mode::readonly;
+  [[deprecated("use mdbx::env::mode::write_file_io instead")]] static constexpr mode write_file_io =
+      mode::write_file_io;
+  [[deprecated("use mdbx::env::mode::write_mapped_io instead")]] static constexpr mode write_mapped_io =
+      mode::write_mapped_io;
+  [[deprecated("use mdbx::env::mode::nested_transactions instead")]] static constexpr mode nested_transactions =
+      mode::nested_transactions;
+  [[deprecated(
+      "use mdbx::env::durability::robust_synchronous instead")]] static constexpr durability robust_synchronous =
+      durability::robust_synchronous;
+  [[deprecated("use mdbx::env::durability::half_synchronous_weak_last instead")]] static constexpr durability
+      half_synchronous_weak_last = durability::half_synchronous_weak_last;
+  [[deprecated("use mdbx::env::durability::lazy_weak_tail instead")]] static constexpr durability lazy_weak_tail =
+      durability::lazy_weak_tail;
+  [[deprecated("use mdbx::env::durability::whole_fragile instead")]] static constexpr durability whole_fragile =
+      durability::whole_fragile;
 
   /// \brief Garbage reclaiming options.
   struct LIBMDBX_API_TYPE reclaiming_options {
@@ -6507,8 +6515,8 @@ public:
   inline ~txn() noexcept;
   /* The base handle must never be move-initialized from the owning
    * txn_managed: the move would silently drop ownership, so the transaction
-   * (and for a writer, the environment's writer lock) would never be released
-   * (issue #77). The exact-match deleted overloads win over the base upcast
+   * (and for a writer, the environment's writer lock) would never be released.
+   * The exact-match deleted overloads win over the base upcast
    * and turn `mdbx::txn t = env.start_write();` into a compile error.
    * Copying from an lvalue txn_managed stays allowed: the copy is a
    * non-owning view and does not change the source's ownership. */
@@ -6687,7 +6695,7 @@ public:
   // списки курсоров.
   // \brief Close all cursors.
   // Опасный API: освобождает C-хендлы курсоров, которыми могут ещё
-  // владеть живые mdbx::cursor_managed (issue #91).
+  // владеть живые mdbx::cursor_managed.
   // inline size_t close_all_cursors() const { return release_all_cursors(false); }
 
   /// \brief Unbind all cursors.
@@ -6701,7 +6709,7 @@ public:
   ///   To keep using a cursor after this call, re-bind it explicitly via
   ///   \ref cursor::bind() / \ref cursor::renew() (the cursor's `unbind()`
   ///   makes the detachment explicit and is the recommended way to invalidate
-  ///   a wrapper you intend to re-use) (issue #146).
+  ///   a wrapper you intend to re-use).
   /// \returns The number of unbound cursors.
   inline size_t unbind_all_cursors() const { return release_all_cursors(true); }
 
@@ -7455,7 +7463,7 @@ public:
   /// since the cursor is non-owning.
   inline ~cursor() noexcept;
   /* Slicing an owning cursor_managed temporary into the base handle would drop
-   * ownership and leak the cursor (issue #77), so these exact-match overloads
+   * ownership and leak the cursor, so these exact-match overloads
    * turn `mdbx::cursor c = txn.open_cursor(map);` into a compile error, while
    * a non-owning view of a cursor_managed lvalue is still allowed. */
   cursor(cursor_managed &&) = delete;
@@ -8230,7 +8238,7 @@ public:
   /// \brief Bind/renew a cursor with a new transaction and specified key-value map handle.
   /// \param txn          The new transaction to attach the cursor to.
   /// \param map_handle   The key-value map (table) handle.
-  /// \throws mdbx::error on failure (issue #146).
+  /// \throws mdbx::error on failure.
   inline void bind(::mdbx::txn &txn, ::mdbx::map_handle map_handle);
 
   /// \brief Unbind cursor from a transaction.
@@ -8238,7 +8246,7 @@ public:
   ///   underlying C object: the wrapper keeps the handle and the destructor
   ///   still closes it. While unbound, any seek/move/read operation fails with
   ///   \ref MDBX_EBADSIGN or \ref MDBX_EINVAL; call \ref renew() / \ref bind()
-  ///   to attach the cursor to a transaction again (issue #146).
+  ///   to attach the cursor to a transaction again.
   inline void unbind();
 
   /// \brief Returns the cursor's transaction.

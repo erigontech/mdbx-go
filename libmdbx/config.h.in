@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.4-253-g7ef781eb at 2026-11-29T16:17:38+03:00),
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z),
  * it is the template for libmdbx's config.h
  ******************************************************************************/
 
@@ -22,6 +22,7 @@
 /* allowing override MDBX_BUILD_CXX=OFF to build the C++ API in "private" mode only for tests */
 #if !defined(MDBX_BUILD_TEST) && !defined(MDBX_BUILD_CXX)
 #cmakedefine01 MDBX_BUILD_CXX /* using MDBX_BUILD_CXX CMake's option */
+
 #endif
 
 #cmakedefine MDBX_DEBUG @MDBX_DEBUG@
@@ -36,13 +37,18 @@
 #ifndef MDBX_LOCKING_AUTO
 #cmakedefine MDBX_LOCKING @MDBX_LOCKING@
 #endif
+#cmakedefine01 MDBX_AVOID_FTOK
 #cmakedefine MDBX_TRUST_RTC_AUTO
 #ifndef MDBX_TRUST_RTC_AUTO
 #cmakedefine01 MDBX_TRUST_RTC
 #endif
 #cmakedefine01 MDBX_DISABLE_VALIDATION
 #cmakedefine01 MDBX_AVOID_MSYNC
-#cmakedefine01 MDBX_ENABLE_REFUND
+/* Clang on x86/x64: __builtin_cpu_supports() pulls __cpu_model from
+ * compiler-rt, whose availability is probed at configure time by
+ * cmake/compiler.cmake. Left empty for other compilers: the engine
+ * decides by itself (see options.h). */
+@MDBX_X86_CPU_FEATURES_DEFINE@
 #cmakedefine01 MDBX_ENABLE_EXCLUSIVE_FASTPATH
 #cmakedefine01 MDBX_ENABLE_BIGFOOT
 #cmakedefine01 MDBX_ENABLE_PGOP_STAT
@@ -51,12 +57,6 @@
 #cmakedefine01 MDBX_ENABLE_DBI_SPARSE
 #cmakedefine01 MDBX_ENABLE_DBI_LOCKFREE
 #cmakedefine01 MDBX_ENABLE_FAKE_NESTED_READONLY_TRANSACTIONS
-
-/* Clang on x86/x64: __builtin_cpu_supports() pulls __cpu_model from
- * compiler-rt, whose availability is probed at configure time by
- * cmake/compiler.cmake. Left empty for other compilers: the engine
- * decides by itself (see options.h). */
-@MDBX_X86_CPU_FEATURES_DEFINE@
 
 /* Windows */
 /* allowing override MDBX_WITHOUT_MSVC_CRT=ON to build the C++ API in "private" mode only for tests */
@@ -110,6 +110,3 @@
 #cmakedefine MDBX_BUILD_METADATA "@MDBX_BUILD_METADATA@"
 #endif
 #cmakedefine MDBX_BUILD_SOURCERY @MDBX_BUILD_SOURCERY@
-
-/* *INDENT-ON* */
-/* clang-format on */
