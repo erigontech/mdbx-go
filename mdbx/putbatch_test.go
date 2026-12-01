@@ -126,6 +126,7 @@ func BenchmarkCursorPut(b *testing.B) {
 	keys, vals := putBatchPairs(numItems)
 
 	run := func(b *testing.B, batch int) {
+		b.Helper()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var pb PutBatch
@@ -201,6 +202,7 @@ func BenchmarkCursorPutScattered(b *testing.B) {
 	}
 
 	run := func(b *testing.B, batch int) {
+		b.Helper()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var pb PutBatch
@@ -274,6 +276,7 @@ func BenchmarkCursorPutScatteredDirty(b *testing.B) {
 	}
 
 	run := func(b *testing.B, batch int) {
+		b.Helper()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var pb PutBatch
