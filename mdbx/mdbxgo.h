@@ -75,6 +75,31 @@ mdbxgo_commit_result     mdbxgo_txn_commit_ex(MDBX_txn *txn);
 mdbxgo_commit_result     mdbxgo_txn_checkpoint(MDBX_txn *txn, MDBX_txn_flags_t weakening);
 mdbxgo_commit_result     mdbxgo_txn_commit_embark_read(MDBX_txn **ptxn);
 
+/* mdbxgo_cursor_prune_dups scans a MDBX_DUPSORT table forward, starting at the
+ * key the cursor rests on, for at most max_keys keys. Each value carries a
+ * big-endian uint64 at num_off (bit-inverted when invert is set); the values
+ * whose number is in [lo, hi) are deleted. Values of a key must be ordered by
+ * that number. On return the cursor rests on the next key to check, or done is
+ * set when the table ended. Running the whole loop here costs one Go-to-C call
+ * per max_keys keys, where the same loop in Go costs several calls per key. */
+typedef struct {
+    int err;
+    bool done;
+    uint64_t scanned_keys;
+    uint64_t deleted_vals; /* all deleted values */
+    uint64_t deleted_dups; /* deleted values of keys removed whole with more than one value */
+    uint64_t min_num, max_num; /* over the deleted values; valid when deleted_vals > 0 */
+} mdbxgo_prune_result;
+mdbxgo_prune_result      mdbxgo_cursor_prune_dups(MDBX_cursor *cur, size_t num_off, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys);
+
+/* mdbxgo_cursor_prune_keys deletes whole keys (with all their values), starting
+ * at the key the cursor rests on, while the big-endian uint64 at the start of
+ * the key is below hi, for at most max_keys keys. done is set when the scan met
+ * a key at or above hi, or the end of the table; otherwise the cursor rests on
+ * the next key to delete. */
+typedef struct { int err; bool done; uint64_t deleted_keys; } mdbxgo_prune_keys_result;
+mdbxgo_prune_keys_result mdbxgo_cursor_prune_keys(MDBX_cursor *cur, uint64_t hi, uint64_t max_keys);
+
 typedef struct { int err; char *kbase; size_t klen; char *vbase; size_t vlen; } mdbxgo_val_result;
 mdbxgo_val_result        mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op);
 mdbxgo_val_result        mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
