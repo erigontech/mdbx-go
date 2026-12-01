@@ -188,6 +188,30 @@ func TestCursor_PruneDups_StartsOnAnyValueOfTheKey(t *testing.T) {
 	})
 }
 
+// A key with many large values keeps them in a nested tree, not in its leaf page.
+func TestCursor_PruneDups_ManyValuesPerKey(t *testing.T) {
+	const valsPerKey = 50
+	payload := string(make([]byte, 400))
+	for _, invert := range []bool{false, true} {
+		for _, r := range []struct{ lo, hi uint64 }{{0, 10}, {20, 30}, {40, valsPerKey}} {
+			t.Run(fmt.Sprintf("invert=%v/%d-%d", invert, r.lo, r.hi), func(t *testing.T) {
+				withPruneTable(t, DupSort, func(tbl *pruneTable) {
+					for key := uint64(1); key <= 2; key++ {
+						for num := range uint64(valsPerKey) {
+							tbl.put(be64(key), pruneVal(num, invert, payload))
+						}
+					}
+					tbl.seek(nil, nil, First)
+
+					wantPruneDups(t, tbl.pruneDups(0, invert, r.lo, r.hi, 100),
+						PruneDupsResult{ScannedKeys: 2, DeletedVals: 20, MinNum: r.lo, MaxNum: r.hi - 1, Done: true})
+					tbl.wantValueCounts(map[uint64]int{1: 40, 2: 40})
+				})
+			})
+		}
+	}
+}
+
 func TestCursor_PruneDups_NothingToScan(t *testing.T) {
 	withPruneTable(t, DupSort, func(tbl *pruneTable) {
 		// An empty table: the cursor has no position.
