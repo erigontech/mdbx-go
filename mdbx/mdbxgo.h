@@ -82,6 +82,8 @@ mdbxgo_val_result        mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata
 /* Puts n pairs packed in data as k0 v0 k1 v1 ..., lens[2*i] and lens[2*i+1] are their lengths.
  * r.val counts the pairs put; on error r.err is the code of pair r.val. */
 mdbxgo_size_result       mdbxgo_cursor_put_batch(MDBX_cursor *cur, char *data, size_t *lens, size_t n, MDBX_put_flags_t flags);
+/* Same packing as mdbxgo_cursor_put_batch. Cursor.UpsertDupBatch in putbatch.go documents what it does. */
+mdbxgo_size_result       mdbxgo_cursor_upsert_dup_batch(MDBX_cursor *cur, char *data, size_t *lens, size_t n, size_t prefix_len);
 
 typedef struct {
     int err;
