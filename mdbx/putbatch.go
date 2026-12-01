@@ -46,7 +46,8 @@ func (c *Cursor) PutBatch(b *PutBatch, flags uint) (n int, err error) {
 // cgo call. The first prefixLen bytes of a value work as a second part of the
 // key: a pair replaces the value of its key that starts with the same prefix,
 // and is added when the key has no such value. When several values of a key
-// start with the prefix, the first of them in value order is replaced.
+// start with the prefix, the first of them in value order is replaced. The
+// table must sort its values as byte strings, which is the default.
 //
 // On error n pairs were put and pair n failed. A value shorter than prefixLen
 // is an error, and so is a prefixLen of 0.
