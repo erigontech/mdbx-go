@@ -391,22 +391,32 @@ func (c *Cursor) RangeDel(mode uint) (numberAffected uint64, err error) {
 // PruneDupsResult reports one Cursor.PruneDups call.
 type PruneDupsResult struct {
 	ScannedKeys uint64
-	DeletedVals uint64 // all deleted values
-	DeletedDups uint64 // deleted values of keys removed whole with more than one value
-	// MinNum and MaxNum cover the deleted values; they are valid when DeletedVals > 0.
+	DeletedVals uint64
+	// DeletedDups counts the deleted values of the keys that had more than one
+	// value and lost all of them.
+	DeletedDups uint64
+	// MinNum and MaxNum are the lowest and the highest number of the deleted
+	// values. They are valid when DeletedVals > 0.
 	MinNum, MaxNum uint64
 	Done           bool // the scan reached the end of the table
 }
 
-// PruneDups scans a DupSort table forward, starting at the key the cursor rests
-// on, for at most maxKeys keys. Each value carries a big-endian uint64 at
-// numOffset (bit-inverted when invert is set), and the values of a key must be
-// ordered by it. PruneDups deletes the values whose number is in [lo, hi). On
-// return the cursor rests on the next key to check, unless Done is set. A
-// maxKeys of 0 is an error.
+// PruneDups deletes values by the number that each value carries: a big-endian
+// uint64 at numOffset, bit-inverted when invert is set. It scans at most maxKeys
+// keys forward, from the key the cursor rests on, and deletes the values whose
+// number is in [lo, hi). Unless Done is set, the cursor then rests on the next
+// key to scan. A cursor that rests on no key has nothing to scan: Done is set.
 //
-// The whole loop runs in C: one cgo call per maxKeys keys, where the same loop
-// built from Get and Del costs several cgo calls per key.
+// The values of a key must be ordered by the number, upward or downward.
+// PruneDups reads only the first and the last value of a key to tell if all,
+// some or none of its values are in the range, so it deletes and keeps wrong
+// values when the order does not hold. The order always holds with numOffset 0
+// and the default value order, and in a table with one value per key.
+//
+// A value too short to hold the number is an error, and so is a maxKeys of 0.
+//
+// The loop runs in C: one cgo call per maxKeys keys, where the same loop built
+// from Get and Del costs several cgo calls per key.
 func (c *Cursor) PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) (PruneDupsResult, error) {
 	r := C.mdbxgo_cursor_prune_dups(c._c, C.size_t(numOffset), C.bool(invert), C.uint64_t(lo), C.uint64_t(hi), C.uint64_t(maxKeys))
 	if err := operrno("mdbxgo_cursor_prune_dups", r.err); err != nil {
@@ -422,11 +432,12 @@ func (c *Cursor) PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) 
 	}, nil
 }
 
-// PruneKeysBelow deletes whole keys (with all their values), starting at the key
-// the cursor rests on, while the big-endian uint64 at the start of the key is
-// below hi, for at most maxKeys keys. done reports that the scan met a key at or
-// above hi, or the end of the table; otherwise the cursor rests on the next key
-// to delete. A maxKeys of 0 is an error. Like PruneDups, the loop runs in C.
+// PruneKeysBelow deletes whole keys, with all their values, while the big-endian
+// uint64 at the start of the key is below hi. It starts at the key the cursor
+// rests on and deletes at most maxKeys keys. done reports that the scan met a
+// key at or above hi, or the end of the table; otherwise the cursor rests on
+// the next key to delete. A key shorter than 8 bytes is an error, and so is a
+// maxKeys of 0. Like PruneDups, the loop runs in C.
 func (c *Cursor) PruneKeysBelow(hi, maxKeys uint64) (deleted uint64, done bool, err error) {
 	r := C.mdbxgo_cursor_prune_keys(c._c, C.uint64_t(hi), C.uint64_t(maxKeys))
 	if err := operrno("mdbxgo_cursor_prune_keys", r.err); err != nil {
