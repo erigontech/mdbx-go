@@ -85,7 +85,7 @@ typedef struct {
     uint64_t deleted_dups;
     uint64_t min_num, max_num;
 } mdbxgo_prune_result;
-mdbxgo_prune_result      mdbxgo_cursor_prune_dups(MDBX_cursor *cur, size_t num_off, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys);
+mdbxgo_prune_result      mdbxgo_cursor_prune_dups(MDBX_cursor *cur, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys);
 
 typedef struct { int err; bool done; uint64_t deleted_keys; } mdbxgo_prune_keys_result;
 mdbxgo_prune_keys_result mdbxgo_cursor_prune_keys(MDBX_cursor *cur, uint64_t hi, uint64_t max_keys);

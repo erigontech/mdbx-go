@@ -401,24 +401,22 @@ type PruneDupsResult struct {
 	Done           bool // the scan reached the end of the table
 }
 
-// PruneDups deletes values by the number that each value carries: a big-endian
-// uint64 at numOffset, bit-inverted when invert is set. It scans at most maxKeys
+// PruneDups deletes values by the number that each value starts with: a
+// big-endian uint64, bit-inverted when invert is set. It scans at most maxKeys
 // keys forward, from the key the cursor rests on, and deletes the values whose
 // number is in [lo, hi). Unless Done is set, the cursor then rests on the next
 // key to scan. A cursor that rests on no key has nothing to scan: Done is set.
 //
-// The values of a key must be ordered by the number, upward or downward.
-// PruneDups reads only the first and the last value of a key to tell if all,
-// some or none of its values are in the range, so it deletes and keeps wrong
-// values when the order does not hold. The order always holds with numOffset 0
-// and the default value order, and in a table with one value per key.
+// PruneDups relies on the default value order, which keeps the values of a key
+// ordered by this number. Do not use it on a table with ReverseDup or a custom
+// value comparator.
 //
-// A value too short to hold the number is an error, and so is a maxKeys of 0.
+// A value shorter than 8 bytes is an error, and so is a maxKeys of 0.
 //
 // The loop runs in C: one cgo call per maxKeys keys, where the same loop built
 // from Get and Del costs several cgo calls per key.
-func (c *Cursor) PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) (PruneDupsResult, error) {
-	r := C.mdbxgo_cursor_prune_dups(c._c, C.size_t(numOffset), C.bool(invert), C.uint64_t(lo), C.uint64_t(hi), C.uint64_t(maxKeys))
+func (c *Cursor) PruneDups(invert bool, lo, hi, maxKeys uint64) (PruneDupsResult, error) {
+	r := C.mdbxgo_cursor_prune_dups(c._c, C.bool(invert), C.uint64_t(lo), C.uint64_t(hi), C.uint64_t(maxKeys))
 	if err := operrno("mdbxgo_cursor_prune_dups", r.err); err != nil {
 		return PruneDupsResult{}, err
 	}

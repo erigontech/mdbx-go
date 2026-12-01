@@ -138,11 +138,11 @@ mdbxgo_size_result mdbxgo_cursor_count(MDBX_cursor *cur) {
     return r;
 }
 
-/* Reads the big-endian uint64 at offset off of v. Returns false when v is too short. */
-static inline bool mdbxgo_be64_at(const MDBX_val *v, size_t off, uint64_t *out) {
-    if (v->iov_len < off || v->iov_len - off < 8)
+/* Reads the big-endian uint64 that v starts with. Returns false when v is too short. */
+static inline bool mdbxgo_be64(const MDBX_val *v, uint64_t *out) {
+    if (v->iov_len < 8)
         return false;
-    const unsigned char *p = (const unsigned char *)v->iov_base + off;
+    const unsigned char *p = (const unsigned char *)v->iov_base;
     *out = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
            ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8) | (uint64_t)p[7];
     return true;
@@ -151,12 +151,11 @@ static inline bool mdbxgo_be64_at(const MDBX_val *v, size_t off, uint64_t *out) 
 /* The numbers to delete, and how a value stores its number. */
 typedef struct {
     uint64_t lo, hi;      /* delete the numbers in [lo, hi) */
-    size_t num_off;       /* where the number starts inside the value */
     uint64_t invert_mask; /* UINT64_MAX when the number is stored bit-inverted, otherwise 0 */
 } mdbxgo_num_range;
 
 static inline bool mdbxgo_num_of(const MDBX_val *val, const mdbxgo_num_range *range, uint64_t *num) {
-    if (!mdbxgo_be64_at(val, range->num_off, num))
+    if (!mdbxgo_be64(val, num))
         return false;
     *num ^= range->invert_mask;
     return true;
@@ -228,14 +227,14 @@ static int mdbxgo_prune_key(MDBX_cursor *cur, const MDBX_val *first_val, const m
     return mdbxgo_prune_values_in_range(cur, range, ascending, r);
 }
 
-mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, size_t num_off, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys) {
+mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys) {
     mdbxgo_prune_result r = {0};
     r.min_num = UINT64_MAX;
     if (max_keys == 0) {
         r.err = MDBX_EINVAL;
         return r;
     }
-    const mdbxgo_num_range range = {.lo = lo, .hi = hi, .num_off = num_off, .invert_mask = invert ? UINT64_MAX : 0};
+    const mdbxgo_num_range range = {.lo = lo, .hi = hi, .invert_mask = invert ? UINT64_MAX : 0};
     MDBX_val key = {0}, val = {0};
 
     /* MDBX_FIRST_DUP: the caller may have left the cursor on any value of the key. */
@@ -263,7 +262,7 @@ mdbxgo_prune_keys_result mdbxgo_cursor_prune_keys(MDBX_cursor *cur, uint64_t hi,
     int rc = mdbx_cursor_get(cur, &key, &val, MDBX_GET_CURRENT);
     for (; rc == MDBX_SUCCESS; rc = mdbx_cursor_get(cur, &key, &val, MDBX_NEXT_NODUP)) {
         uint64_t num = 0;
-        if (!mdbxgo_be64_at(&key, 0, &num)) {
+        if (!mdbxgo_be64(&key, &num)) {
             r.err = MDBX_EINVAL;
             return r;
         }
