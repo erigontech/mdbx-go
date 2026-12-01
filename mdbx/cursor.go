@@ -402,7 +402,8 @@ type PruneDupsResult struct {
 // on, for at most maxKeys keys. Each value carries a big-endian uint64 at
 // numOffset (bit-inverted when invert is set), and the values of a key must be
 // ordered by it. PruneDups deletes the values whose number is in [lo, hi). On
-// return the cursor rests on the next key to check, unless Done is set.
+// return the cursor rests on the next key to check, unless Done is set. A
+// maxKeys of 0 is an error.
 //
 // The whole loop runs in C: one cgo call per maxKeys keys, where the same loop
 // built from Get and Del costs several cgo calls per key.
@@ -425,7 +426,7 @@ func (c *Cursor) PruneDups(numOffset uint, invert bool, lo, hi, maxKeys uint64) 
 // the cursor rests on, while the big-endian uint64 at the start of the key is
 // below hi, for at most maxKeys keys. done reports that the scan met a key at or
 // above hi, or the end of the table; otherwise the cursor rests on the next key
-// to delete. Like PruneDups, the loop runs in C.
+// to delete. A maxKeys of 0 is an error. Like PruneDups, the loop runs in C.
 func (c *Cursor) PruneKeysBelow(hi, maxKeys uint64) (deleted uint64, done bool, err error) {
 	r := C.mdbxgo_cursor_prune_keys(c._c, C.uint64_t(hi), C.uint64_t(maxKeys))
 	if err := operrno("mdbxgo_cursor_prune_keys", r.err); err != nil {

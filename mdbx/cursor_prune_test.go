@@ -256,6 +256,22 @@ func TestCursor_PruneKeysBelow_ShortKey(t *testing.T) {
 	})
 }
 
+// A call that scans no key makes no progress, so a caller loop would never end.
+func TestCursor_Prune_ZeroMaxKeys(t *testing.T) {
+	withPruneTable(t, DupSort, func(tbl *pruneTable) {
+		tbl.put(be64(1), be64(1))
+		tbl.seek(nil, nil, First)
+
+		if _, err := tbl.cur.PruneDups(0, false, 0, 10, 0); err == nil {
+			t.Error("PruneDups: maxKeys 0 must be an error")
+		}
+		if _, _, err := tbl.cur.PruneKeysBelow(10, 0); err == nil {
+			t.Error("PruneKeysBelow: maxKeys 0 must be an error")
+		}
+		tbl.wantValueCounts(map[uint64]int{1: 1})
+	})
+}
+
 // A table without DupSort is a table with one value per key.
 func TestCursor_Prune_TableWithoutDupSort(t *testing.T) {
 	withPruneTable(t, 0, func(tbl *pruneTable) {

@@ -150,6 +150,10 @@ static inline bool mdbxgo_prune_num(const MDBX_val *val, size_t num_off, uint64_
 mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, size_t num_off, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys) {
     mdbxgo_prune_result r = {0};
     r.min_num = UINT64_MAX;
+    if (max_keys == 0) {
+        r.err = MDBX_EINVAL;
+        return r;
+    }
     const uint64_t flip = invert ? UINT64_MAX : 0;
     MDBX_val key = {0}, val = {0}, dup = {0};
 
@@ -224,6 +228,10 @@ mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, size_t num_off, b
 
 mdbxgo_prune_keys_result mdbxgo_cursor_prune_keys(MDBX_cursor *cur, uint64_t hi, uint64_t max_keys) {
     mdbxgo_prune_keys_result r = {0};
+    if (max_keys == 0) {
+        r.err = MDBX_EINVAL;
+        return r;
+    }
     MDBX_val key = {0}, val = {0};
 
     int rc = mdbx_cursor_get(cur, &key, &val, MDBX_GET_CURRENT);
