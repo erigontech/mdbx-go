@@ -153,7 +153,8 @@ mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, size_t num_off, b
     const uint64_t flip = invert ? UINT64_MAX : 0;
     MDBX_val key = {0}, val = {0}, dup = {0};
 
-    int rc = mdbx_cursor_get(cur, &key, &val, MDBX_GET_CURRENT);
+    /* The caller may have left the cursor on any value of the first key. */
+    int rc = mdbx_cursor_get(cur, &key, &val, MDBX_FIRST_DUP);
     while (rc == MDBX_SUCCESS) {
         if (r.scanned_keys == max_keys)
             return r;

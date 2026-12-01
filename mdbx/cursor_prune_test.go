@@ -147,6 +147,88 @@ func TestCursor_PruneDups_NumberOffsetAndLowerBound(t *testing.T) {
 	}
 }
 
+func TestCursor_PruneDups_StartsOnAnyValueOfTheKey(t *testing.T) {
+	env, _ := setup(t)
+	err := env.Update(func(txn *Txn) error {
+		db, err := txn.OpenDBISimple("prune", Create|DupSort)
+		if err != nil {
+			return err
+		}
+		for _, num := range []uint64{1, 4, 7} {
+			if err := txn.Put(db, []byte("k"), pruneTestVal(num, false, ""), 0); err != nil {
+				return err
+			}
+		}
+		cur, err := txn.OpenCursor(db)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+		if _, _, err := cur.Get([]byte("k"), pruneTestVal(4, false, ""), GetBoth); err != nil {
+			return err
+		}
+		r, err := cur.PruneDups(0, false, 2, 8, 1)
+		if err != nil {
+			return err
+		}
+		if r.DeletedVals != 2 || r.MinNum != 4 || r.MaxNum != 7 {
+			t.Errorf("result: %+v", r)
+		}
+		if got := pruneTestDump(t, txn, db, false)["k"]; len(got) != 1 || got[0] != 1 {
+			t.Errorf("left in key: %v, want [1]", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCursor_PruneDups_NothingToScan(t *testing.T) {
+	env, _ := setup(t)
+	err := env.Update(func(txn *Txn) error {
+		db, err := txn.OpenDBISimple("prune", Create|DupSort)
+		if err != nil {
+			return err
+		}
+		cur, err := txn.OpenCursor(db)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+
+		// An empty table: the cursor has no position.
+		r, err := cur.PruneDups(0, false, 0, 10, 100)
+		if err != nil {
+			return err
+		}
+		if !r.Done || r.ScannedKeys != 0 || r.DeletedVals != 0 {
+			t.Errorf("empty table: %+v", r)
+		}
+
+		// A scan that already reached the end of the table.
+		if err := txn.Put(db, []byte("k"), pruneTestVal(20, false, ""), 0); err != nil {
+			return err
+		}
+		if _, _, err := cur.Get(nil, nil, First); err != nil {
+			return err
+		}
+		for range 2 {
+			r, err = cur.PruneDups(0, false, 0, 10, 100)
+			if err != nil {
+				return err
+			}
+			if !r.Done || r.DeletedVals != 0 {
+				t.Errorf("after the end: %+v", r)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCursor_PruneDups_ShortValue(t *testing.T) {
 	env, _ := setup(t)
 	err := env.Update(func(txn *Txn) error {
