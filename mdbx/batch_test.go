@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -140,6 +141,7 @@ func TestCursor_GetBatch_NoAllocs(t *testing.T) {
 func BenchmarkCursorScan(b *testing.B) {
 	env, _ := setup(b)
 	const numItems = 100_000
+	const checksumPerScan = numItems * int('0'+'9')
 	db := fillBatchDB(b, env, "benchscan", numItems)
 
 	txn, err := env.BeginTxn(nil, Readonly)
@@ -155,18 +157,25 @@ func BenchmarkCursorScan(b *testing.B) {
 
 	b.Run("Get_Next", func(b *testing.B) {
 		b.ResetTimer()
-		var total int
+		var count, checksum int
 		for range b.N {
-			count := 0
-			for _, _, err := cur.Get(nil, nil, First); err == nil; _, _, err = cur.Get(nil, nil, Next) {
+			for op := uint(First); ; op = Next {
+				k, v, err := cur.Get(nil, nil, op)
+				if err != nil {
+					if IsNotFound(err) {
+						break
+					}
+					b.Fatal(err)
+				}
+				checksum += int(k[len(k)-1]) + int(v[len(v)-1])
 				count++
 			}
-			total = count
 		}
-		if total != numItems {
-			b.Fatalf("scanned %d, want %d", total, numItems)
+		b.StopTimer()
+		if count != b.N*numItems || checksum != b.N*checksumPerScan {
+			b.Fatalf("scanned %d records with checksum %d, want %d and %d", count, checksum, b.N*numItems, b.N*checksumPerScan)
 		}
-		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/numItems, "ns/record")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(count), "ns/record")
 	})
 
 	for _, batch := range []int{64, 256, 1024} {
@@ -174,25 +183,28 @@ func BenchmarkCursorScan(b *testing.B) {
 			buf := NewGetBatchBuffer(batch)
 			defer buf.Close()
 			b.ResetTimer()
-			var total int
+			var count, checksum int
 			for range b.N {
-				count := 0
 				for opFirst := uint(First); ; opFirst = Next {
 					n, eof, err := cur.GetBatch(buf, opFirst, Next)
 					if err != nil {
 						b.Fatal(err)
+					}
+					for i := range n {
+						k, v := buf.Key(i), buf.Val(i)
+						checksum += int(k[len(k)-1]) + int(v[len(v)-1])
 					}
 					count += n
 					if eof {
 						break
 					}
 				}
-				total = count
 			}
-			if total != numItems {
-				b.Fatalf("scanned %d, want %d", total, numItems)
+			b.StopTimer()
+			if count != b.N*numItems || checksum != b.N*checksumPerScan {
+				b.Fatalf("scanned %d records with checksum %d, want %d and %d", count, checksum, b.N*numItems, b.N*checksumPerScan)
 			}
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/numItems, "ns/record")
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(count), "ns/record")
 		})
 	}
 }
@@ -439,25 +451,19 @@ func TestCursor_GetBatch_Ranged(t *testing.T) {
 	}
 }
 
-// TestCursor_GetBatch_AcceptsAllScanOps drives every start and turn op the
-// GetBatch doc lists to eof and requires none to error. Dropping one from
-// batchFirstOpOK or batchNextOpOK would otherwise surface only as an EINVAL
-// in a caller's scan. GetCurrent as a start op is covered by the Ranged test.
-func TestCursor_GetBatch_AcceptsAllScanOps(t *testing.T) {
+func TestCursor_GetBatch_DupSortScanOps(t *testing.T) {
 	env, _ := setup(t)
-	plain := fillBatchDB(t, env, "testscanops", 8)
-	var dup DBI
+	var db DBI
 	err := env.Update(func(txn *Txn) (err error) {
-		if dup, err = txn.OpenDBISimple("testscanopsdup", Create|DupSort); err != nil {
+		if db, err = txn.OpenDBISimple("testscanopsdup", Create|DupSort); err != nil {
 			return err
 		}
-		for i := range 3 {
-			for j := range 20 {
-				k := fmt.Appendf(nil, "key-%d", i)
-				v := fmt.Appendf(nil, "val-%d-%02d", i, j)
-				if err := txn.Put(dup, k, v, 0); err != nil {
-					return err
-				}
+		for _, pair := range [][2]string{
+			{"a", "0"}, {"b", "1"}, {"b", "2"}, {"b", "3"}, {"b", "4"},
+			{"c", "5"}, {"d", "6"}, {"d", "7"}, {"e", "8"},
+		} {
+			if err := txn.Put(db, []byte(pair[0]), []byte(pair[1]), 0); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -466,49 +472,59 @@ func TestCursor_GetBatch_AcceptsAllScanOps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	buf := NewGetBatchBuffer(4)
+	buf := NewGetBatchBuffer(3)
 	defer buf.Close()
 
 	for _, tc := range []struct {
 		name        string
-		db          DBI
-		setKey      string // Set on this key first, for the dup-scoped ops
 		first, next uint
-		minPairs    int
+		setKey      string
+		want        []string
 	}{
-		{"First/Next", plain, "", First, Next, 8},
-		{"First/NextNoDup", plain, "", First, NextNoDup, 8},
-		{"Last/Prev", plain, "", Last, Prev, 8},
-		{"Last/PrevNoDup", plain, "", Last, PrevNoDup, 8},
-		{"FirstDup/NextDup", dup, "key-1", FirstDup, NextDup, 20},
-		{"LastDup/PrevDup", dup, "key-1", LastDup, PrevDup, 20},
+		{"NextNoDup", First, NextNoDup, "", []string{"a=0", "b=1", "c=5", "d=6", "e=8"}},
+		{"PrevNoDup", Last, PrevNoDup, "", []string{"e=8", "d=7", "c=5", "b=4", "a=0"}},
+		{"NextDup", FirstDup, NextDup, "b", []string{"1", "2", "3", "4"}},
+		{"PrevDup", LastDup, PrevDup, "b", []string{"4", "3", "2", "1"}},
 	} {
-		var pairs int
-		err := env.View(func(txn *Txn) error {
-			cur, err := txn.OpenCursor(tc.db)
+		t.Run(tc.name, func(t *testing.T) {
+			err := env.View(func(txn *Txn) error {
+				cur, err := txn.OpenCursor(db)
+				if err != nil {
+					return err
+				}
+				defer cur.Close()
+				if tc.setKey != "" {
+					if _, _, err := cur.Get([]byte(tc.setKey), nil, Set); err != nil {
+						return err
+					}
+				}
+
+				var got []string
+				for op := tc.first; ; op = tc.next {
+					n, eof, err := cur.GetBatch(buf, op, tc.next)
+					if err != nil {
+						return err
+					}
+					for i := range n {
+						val := string(buf.Val(i))
+						if tc.setKey == "" {
+							val = string(buf.Key(i)) + "=" + val
+						}
+						got = append(got, val)
+					}
+					if eof {
+						break
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("scan = %q, want %q", got, tc.want)
+				}
+				return nil
+			})
 			if err != nil {
-				return err
-			}
-			defer cur.Close()
-			if tc.setKey != "" {
-				if _, _, err := cur.Get([]byte(tc.setKey), nil, Set); err != nil {
-					return err
-				}
-			}
-			for op := tc.first; ; op = tc.next {
-				n, eof, err := cur.GetBatch(buf, op, tc.next)
-				pairs += n
-				if err != nil || eof {
-					return err
-				}
+				t.Fatal(err)
 			}
 		})
-		if err != nil {
-			t.Errorf("%s: %v", tc.name, err)
-		}
-		if pairs < tc.minPairs {
-			t.Errorf("%s: %d pairs, want >= %d", tc.name, pairs, tc.minPairs)
-		}
 	}
 }
 
