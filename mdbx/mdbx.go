@@ -132,8 +132,9 @@ package mdbx
 #cgo windows CFLAGS:  -O2 -g -DNDEBUG=1 -std=gnu11 -fvisibility=hidden -ffast-math -fexceptions -fno-common -W -Wno-deprecated-declarations -Wno-bad-function-cast -Wno-cast-function-type -Wall -Wno-format -Wno-format-security -Wno-implicit-fallthrough -Wno-unused-parameter -Wno-unused-function -Wno-format-extra-args -Wno-missing-field-initializers -Wno-strict-prototypes
 
 // libmdbx defaults to System V semaphores on macOS. They inherit the data file
-// mode, so a read-only file gives EACCES, and the small default kern.sysv limits
-// fail any process with more than a few open environments with ENOLCK.
+// mode, so a read-only file gives EACCES. Two data files with the same low 16
+// inode bits cannot be open together (ENOLCK), and kern.sysv.semume limits a
+// process to 10 write transactions at a time (EINVAL).
 #cgo darwin CFLAGS: -DMDBX_LOCKING=2001
 
 #cgo windows LDFLAGS: -lntdll
