@@ -107,21 +107,34 @@ mdbxgo_val_result mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn
     return r;
 }
 
+typedef struct {
+    MDBX_val *pairs;
+    size_t n, max;
+} mdbxgo_batch;
+
+static int mdbxgo_batch_add(void *context, MDBX_val *key, MDBX_val *val, void *arg) {
+    mdbxgo_batch *b = context;
+    (void)arg;
+    b->pairs[2 * b->n] = *key;
+    b->pairs[2 * b->n + 1] = *val;
+    return ++b->n == b->max ? MDBX_RESULT_TRUE : MDBX_RESULT_FALSE;
+}
+
 mdbxgo_size_result mdbxgo_cursor_get_batch(MDBX_cursor *cur, MDBX_val *pairs, size_t max_pairs,
                                            MDBX_cursor_op op_first, MDBX_cursor_op op_next) {
     mdbxgo_size_result r = {0};
-    MDBX_cursor_op op = op_first;
-    while (r.val < max_pairs) {
-        MDBX_val key = {0}, val = {0};
-        r.err = mdbx_cursor_get(cur, &key, &val, op);
-        /* RESULT_TRUE carries a pair; defensive, the Go side rejects its ops */
-        if (r.err != MDBX_SUCCESS && r.err != MDBX_RESULT_TRUE)
-            break;
-        pairs[2 * r.val] = key;
-        pairs[2 * r.val + 1] = val;
-        r.val++;
-        op = op_next;
-    }
+    mdbxgo_batch b = {pairs, 0, max_pairs};
+    MDBX_val key = {0}, val = {0};
+    /* mdbx_cursor_scan can't start with a step op: position first, then scan from the current record */
+    r.err = mdbx_cursor_get(cur, &key, &val, op_first);
+    if (r.err != MDBX_SUCCESS)
+        return r;
+    r.err = mdbx_cursor_scan(cur, mdbxgo_batch_add, &b, MDBX_GET_CURRENT, op_next, NULL);
+    r.val = b.n;
+    if (r.err == MDBX_RESULT_TRUE)
+        r.err = MDBX_SUCCESS;
+    else if (r.err == MDBX_RESULT_FALSE)
+        r.err = MDBX_NOTFOUND;
     return r;
 }
 

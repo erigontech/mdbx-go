@@ -135,10 +135,10 @@ func batchNextOpOK(op uint) bool {
 //
 // n is the number of pairs stored (read via buf.Key/Val). The first n pairs
 // are valid even when err != nil (the error came from the step after them).
-// eof is true when iteration was exhausted before the buffer filled
-// (MDBX_NOTFOUND, or MDBX_ENODATA, which GetCurrent returns when there is
-// nothing at the cursor); otherwise continue with
-// c.GetBatch(buf, opNext, opNext).
+// eof is true when iteration was exhausted before the buffer filled;
+// otherwise continue with c.GetBatch(buf, opNext, opNext). GetCurrent,
+// FirstDup and LastDup on a cursor that points nowhere return the
+// MDBX_ENODATA error, as Cursor.Get does.
 //
 // GetBatch leaves the cursor on the last stored pair, not on the one being
 // handled, so cursor ops in the handler (Del, PutCurrent, GetCurrent, any
@@ -181,10 +181,11 @@ func (c *Cursor) getBatch(buf *GetBatchBuffer, opFirst, opNext uint) (n int, eof
 	)
 	n = int(r.val)
 	buf.n = n
-	switch r.err {
-	case success, C.MDBX_RESULT_TRUE: // RESULT_TRUE: defensive, the allow-lists exclude its ops
+	switch {
+	case r.err == success:
 		return n, false, nil
-	case C.MDBX_NOTFOUND, C.MDBX_ENODATA:
+	// ENODATA from a positioning op means the cursor points nowhere, not EOF.
+	case r.err == C.MDBX_NOTFOUND, r.err == C.MDBX_ENODATA && batchNextOpOK(opFirst):
 		return n, true, nil
 	default:
 		// A mid-batch error may still have produced the first n valid pairs.

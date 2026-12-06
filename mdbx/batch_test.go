@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"math/rand"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -99,13 +102,10 @@ func TestCursor_GetBatch_EmptyDB(t *testing.T) {
 			t.Errorf("GetBatch on empty table: n=%d eof=%v, want 0/true", n, eof)
 		}
 
-		// GetCurrent reports an empty table with MDBX_ENODATA, not MDBX_NOTFOUND.
+		// The cursor points nowhere: an error, as from Cursor.Get.
 		n, eof, err = cur.GetBatch(buf, GetCurrent, Next)
-		if err != nil {
-			return err
-		}
-		if n != 0 || !eof {
-			t.Errorf("GetBatch(GetCurrent) on empty table: n=%d eof=%v, want 0/true", n, eof)
+		if !IsNoData(err) || n != 0 || eof {
+			t.Errorf("GetBatch(GetCurrent) on empty table: n=%d eof=%v err=%v, want 0/false/ENODATA", n, eof, err)
 		}
 		return nil
 	})
@@ -263,12 +263,12 @@ func TestCursor_GetBatch_PartialOnError(t *testing.T) {
 		}
 		defer cur.Close()
 
-		// First succeeds; GetMultiple on a non-DupFixed table fails with
+		// First succeeds; NextMultiple on a non-DupFixed table fails with
 		// MDBX_INCOMPATIBLE on the second step. No op GetBatch accepts fails
 		// mid-batch, so this goes through getBatch.
-		n, eof, err := cur.getBatch(buf, First, GetMultiple)
+		n, eof, err := cur.getBatch(buf, First, NextMultiple)
 		if err == nil {
-			t.Fatal("getBatch(First, GetMultiple): expected error, got nil")
+			t.Fatal("getBatch(First, NextMultiple): expected error, got nil")
 		}
 		if eof {
 			t.Error("eof must be false on error")
@@ -741,4 +741,218 @@ func assertPanics(t *testing.T, name string, fn func()) {
 		}
 	}()
 	fn()
+}
+
+// GetCurrent, FirstDup and LastDup on a cursor that points nowhere must fail
+// like Cursor.Get does: a clean EOF would hide a non-empty table.
+func TestCursor_GetBatch_UnpositionedIsError(t *testing.T) {
+	env, _ := setup(t)
+	db := fillBatchDB(t, env, "testbatchunpositioned", 10)
+
+	buf := NewGetBatchBuffer(8)
+	defer buf.Close()
+
+	err := env.View(func(txn *Txn) error {
+		for _, op := range []uint{GetCurrent, FirstDup, LastDup} {
+			cur, err := txn.OpenCursor(db)
+			if err != nil {
+				return err
+			}
+			n, eof, err := cur.GetBatch(buf, op, Next)
+			cur.Close()
+			if err == nil || eof || n != 0 {
+				t.Errorf("GetBatch(%d, Next) on an unpositioned cursor: n=%d eof=%v err=%v, want an error", op, n, eof, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+// GetBatch must return exactly what a Cursor.Get loop with the same ops
+// returns, for every allowed op pair, from random cursor positions.
+func TestCursor_GetBatch_MatchesGet(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	env, _ := setup(t)
+	rnd := rand.New(rand.NewSource(1))
+	var dbs [3]DBI
+	if err := env.Update(func(txn *Txn) error {
+		for di, flags := range []uint{0, DupSort, DupSort | DupFixed} {
+			db, err := txn.OpenDBISimple(fmt.Sprintf("testbatchmatch%d", di), Create|flags)
+			if err != nil {
+				return err
+			}
+			dbs[di] = db
+			for i := range 3000 {
+				k := fmt.Appendf(nil, "%04d", rnd.Intn(800))
+				var v []byte
+				switch di {
+				case 0:
+					v = bytes.Repeat([]byte{byte(i)}, []int{0, 5, 100, 9000}[rnd.Intn(4)])
+				case 1:
+					v = bytes.Repeat([]byte{byte(i)}, rnd.Intn(200))
+				case 2:
+					v = fmt.Appendf(nil, "%08d", rnd.Intn(1e6))
+				}
+				if err := txn.Put(db, k, v, 0); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	firsts := []uint{First, FirstDup, Last, LastDup, GetCurrent, Next, NextDup, NextNoDup, Prev, PrevDup, PrevNoDup}
+	nexts := []uint{Next, NextDup, NextNoDup, Prev, PrevDup, PrevNoDup}
+	for _, flags := range []uint{Readonly, 0} {
+		txn, err := env.BeginTxn(nil, flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3000 {
+			db := dbs[rnd.Intn(len(dbs))]
+			batchCur, _ := txn.OpenCursor(db)
+			getCur, _ := txn.OpenCursor(db)
+			if rnd.Intn(5) > 0 {
+				k := fmt.Appendf(nil, "%04d", rnd.Intn(820))
+				batchCur.Get(k, nil, SetRange)
+				getCur.Get(k, nil, SetRange)
+			}
+			opFirst, opNext := firsts[rnd.Intn(len(firsts))], nexts[rnd.Intn(len(nexts))]
+			buf := NewGetBatchBuffer(1 + rnd.Intn(40))
+			getOp := opFirst
+		batches:
+			for batchOp := opFirst; ; batchOp = opNext {
+				n, eof, err := batchCur.GetBatch(buf, batchOp, opNext)
+				for i := range buf.Cap() {
+					op := getOp
+					k, v, gerr := getCur.Get(nil, nil, op)
+					if gerr != nil {
+						wantEOF := IsNotFound(gerr) || IsNoData(gerr) && (i > 0 || batchNextOpOK(batchOp))
+						if i != n || eof != wantEOF || (!eof && err == nil) {
+							t.Fatalf("db %d (%d, %d): GetBatch n=%d eof=%v err=%v; Get loop stopped at %d with %v", db, opFirst, opNext, n, eof, err, i, gerr)
+						}
+						break batches
+					}
+					getOp = opNext
+					if i >= n {
+						t.Fatalf("db %d (%d, %d): GetBatch n=%d eof=%v err=%v; Get loop has a record at %d", db, opFirst, opNext, n, eof, err, i)
+					}
+					// Cursor.Get returns no key for FirstDup and LastDup.
+					if (op != FirstDup && op != LastDup) && !bytes.Equal(k, buf.Key(i)) || !bytes.Equal(v, buf.Val(i)) {
+						t.Fatalf("db %d (%d, %d) pair %d: GetBatch %q=%x, Get %q=%x", db, opFirst, opNext, i, buf.Key(i), buf.Val(i), k, v)
+					}
+				}
+				if n != buf.Cap() || eof || err != nil {
+					t.Fatalf("db %d (%d, %d): GetBatch n=%d eof=%v err=%v, want a full buffer", db, opFirst, opNext, n, eof, err)
+				}
+			}
+			buf.Close()
+			batchCur.Close()
+			getCur.Close()
+		}
+		txn.Abort()
+	}
+}
+
+// After a scan to the end, the cursor must behave as after a Cursor.Get loop:
+// the next Prev, Next, GetCurrent and Del see the same records.
+func TestCursor_GetBatch_EndStateMatchesGet(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	env, _ := setup(t)
+	for _, flags := range []uint{0, DupSort} {
+		for _, numItems := range []int{1, 5, 300} {
+			var db DBI
+			if err := env.Update(func(txn *Txn) (err error) {
+				db, err = txn.OpenDBISimple(fmt.Sprintf("testbatchend%d_%d", flags, numItems), Create|flags)
+				if err != nil {
+					return err
+				}
+				for i := range numItems {
+					k := i
+					if flags != 0 {
+						k = i / 3
+					}
+					if err := txn.Put(db, fmt.Appendf(nil, "k%06d", k), fmt.Appendf(nil, "v%06d", i), 0); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, ops := range [][2]uint{{First, Next}, {Last, Prev}, {First, NextNoDup}, {Last, PrevNoDup}, {FirstDup, NextDup}, {LastDup, PrevDup}} {
+				for _, after := range []string{"P", "N", "C", "DC", "DN", "DP", "DDC"} {
+					var got [2]string
+					for mode := range got {
+						got[mode] = runAfterScan(t, env, db, mode == 1, ops, after)
+					}
+					if got[0] != got[1] {
+						t.Errorf("%d items, flags %d, ops %v, then %s:\n  Get loop: %s\n  GetBatch: %s", numItems, flags, ops, after, got[0], got[1])
+					}
+				}
+			}
+		}
+	}
+}
+
+// runAfterScan scans db to the end with a Cursor.Get loop or with GetBatch,
+// then runs the after ops (P=Prev, N=Next, C=GetCurrent, D=Del) and the
+// number of records left, all in a write txn that is aborted at the end.
+func runAfterScan(t *testing.T, env *Env, db DBI, batch bool, ops [2]uint, after string) string {
+	t.Helper()
+	txn, err := env.BeginTxn(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txn.Abort()
+	cur, err := txn.OpenCursor(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Close()
+	if ops[0] == FirstDup || ops[0] == LastDup {
+		if _, _, err := cur.Get(nil, nil, First); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if batch {
+		buf := NewGetBatchBuffer(7)
+		defer buf.Close()
+		for op := ops[0]; ; op = ops[1] {
+			if _, eof, err := cur.GetBatch(buf, op, ops[1]); eof || err != nil {
+				break
+			}
+		}
+	} else {
+		for op := ops[0]; ; op = ops[1] {
+			if _, _, err := cur.Get(nil, nil, op); err != nil {
+				break
+			}
+		}
+	}
+	var sb strings.Builder
+	for _, a := range after {
+		if a == 'D' {
+			fmt.Fprintf(&sb, "del:%v ", cur.Del(0))
+			continue
+		}
+		k, v, err := cur.Get(nil, nil, map[rune]uint{'P': Prev, 'N': Next, 'C': GetCurrent}[a])
+		fmt.Fprintf(&sb, "%c:%s=%s,%v ", a, k, v, err)
+	}
+	left := 0
+	for op := uint(First); ; op = Next {
+		if _, _, err := cur.Get(nil, nil, op); err != nil {
+			break
+		}
+		left++
+	}
+	fmt.Fprintf(&sb, "left:%d", left)
+	return sb.String()
 }
