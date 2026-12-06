@@ -961,3 +961,84 @@ func runAfterScan(t *testing.T, env *Env, db DBI, batch bool, ops [2]uint, after
 	fmt.Fprintf(&sb, "left:%d", left)
 	return sb.String()
 }
+
+// After a Del, the positioning ops must return what Cursor.Get returns from the
+// same cursor state: the record they land on comes first in the batch.
+func TestCursor_GetBatch_AfterDelMatchesGet(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	env, _ := setup(t)
+	var db DBI
+	if err := env.Update(func(txn *Txn) (err error) {
+		db, err = txn.OpenDBISimple("testbatchafterdel", Create|DupSort)
+		if err != nil {
+			return err
+		}
+		if err := txn.Put(db, []byte("a"), []byte("v"), 0); err != nil {
+			return err
+		}
+		for _, v := range []string{"v0", "v1", "v2"} {
+			if err := txn.Put(db, []byte("b"), []byte(v), 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ops := range [][2]uint{{LastDup, PrevDup}, {FirstDup, NextDup}, {GetCurrent, Next}, {GetCurrent, Prev}, {Next, Next}, {Prev, Prev}, {NextDup, NextDup}, {PrevDup, PrevDup}, {NextNoDup, NextNoDup}, {PrevNoDup, PrevNoDup}} {
+		for _, size := range []int{1, 8} {
+			var got [2]string
+			for mode := range got {
+				txn, err := env.BeginTxn(nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cur, err := txn.OpenCursor(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := cur.Get([]byte("a"), nil, SetKey); err != nil {
+					t.Fatal(err)
+				}
+				if err := cur.Del(0); err != nil {
+					t.Fatal(err)
+				}
+				var sb strings.Builder
+				if mode == 0 {
+					for i, op := 0, ops[0]; i < size; i, op = i+1, ops[1] {
+						k, v, err := cur.Get(nil, nil, op)
+						if err != nil {
+							fmt.Fprintf(&sb, "%v", err)
+							break
+						}
+						if op == FirstDup || op == LastDup {
+							k = []byte("b")
+						}
+						fmt.Fprintf(&sb, "%s=%s ", k, v)
+					}
+				} else {
+					buf := NewGetBatchBuffer(size)
+					n, eof, err := cur.GetBatch(buf, ops[0], ops[1])
+					for i := range n {
+						fmt.Fprintf(&sb, "%s=%s ", buf.Key(i), buf.Val(i))
+					}
+					if n < size {
+						if eof {
+							sb.WriteString(ErrNotFound.Error())
+						} else {
+							fmt.Fprintf(&sb, "%v", err)
+						}
+					}
+					buf.Close()
+				}
+				got[mode] = sb.String()
+				cur.Close()
+				txn.Abort()
+			}
+			if got[0] != got[1] {
+				t.Errorf("ops %v, batch %d after Del:\n  Get loop: %s\n  GetBatch: %s", ops, size, got[0], got[1])
+			}
+		}
+	}
+}
