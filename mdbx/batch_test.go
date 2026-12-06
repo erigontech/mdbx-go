@@ -2,6 +2,7 @@ package mdbx
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -823,7 +824,7 @@ func TestCursor_GetBatch_MatchesGet(t *testing.T) {
 				// A key past the last one leaves both cursors unpositioned.
 				_, _, batchErr := batchCur.Get(k, nil, SetRange)
 				_, _, getErr := getCur.Get(k, nil, SetRange)
-				if batchErr != getErr {
+				if !errors.Is(batchErr, getErr) {
 					t.Fatalf("SetRange %q: %v and %v", k, batchErr, getErr)
 				}
 			}
