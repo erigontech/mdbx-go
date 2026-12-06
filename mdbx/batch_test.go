@@ -820,8 +820,12 @@ func TestCursor_GetBatch_MatchesGet(t *testing.T) {
 			getCur, _ := txn.OpenCursor(db)
 			if rnd.Intn(5) > 0 {
 				k := fmt.Appendf(nil, "%04d", rnd.Intn(820))
-				batchCur.Get(k, nil, SetRange)
-				getCur.Get(k, nil, SetRange)
+				// A key past the last one leaves both cursors unpositioned.
+				_, _, batchErr := batchCur.Get(k, nil, SetRange)
+				_, _, getErr := getCur.Get(k, nil, SetRange)
+				if batchErr != getErr {
+					t.Fatalf("SetRange %q: %v and %v", k, batchErr, getErr)
+				}
 			}
 			opFirst, opNext := firsts[rnd.Intn(len(firsts))], nexts[rnd.Intn(len(nexts))]
 			buf := NewGetBatchBuffer(1 + rnd.Intn(40))
