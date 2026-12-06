@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-787-g07ef948f at 2026-12-06T12:10:38Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -1325,9 +1325,9 @@ struct MDBX_env {
   mdbx_atomic_uint32_t *dbi_seqs; /* array of dbi sequence numbers */
   unsigned maxgc_large1page;      /* Number of pgno_t fit in a single large page */
   unsigned maxgc_per_branch;
-  mdbx_pid_t registered_reader_pid; /* have liveness lock in reader table */
-  void *userctx;                    /* User-settable context */
-  MDBX_hsr_func hsr_callback;       /* Callback for kicking laggard readers */
+  mdbx_pid_t registered_livepid; /* have liveness lock (process working with DB) */
+  void *userctx;                 /* User-settable context */
+  MDBX_hsr_func hsr_callback;    /* Callback for kicking laggard readers */
   size_t madv_threshold;
 
   struct {
@@ -3748,11 +3748,11 @@ MDBX_INTERNAL int windows_seize_exclusive(MDBX_env *env);
 MDBX_INTERNAL int lck_op(const mdbx_filehandle_t fd, int cmd, const int lck, const off_t offset, off_t len);
 #endif /* Windows */
 
-MDBX_INTERNAL int lck_rpid_set(MDBX_env *env);
+MDBX_INTERNAL int lck_livepid_set(MDBX_env *env);
 
-MDBX_INTERNAL int lck_rpid_clear(MDBX_env *env);
+MDBX_INTERNAL int lck_livepid_clear(MDBX_env *env);
 
-MDBX_INTERNAL int lck_rpid_check(MDBX_env *env, uint32_t pid);
+MDBX_INTERNAL int lck_livepid_check(MDBX_env *env, uint32_t pid);
 
 MDBX_INTERNAL bool dxb_shrink_attempt_allowed(MDBX_env *env);
 
@@ -11617,17 +11617,26 @@ __hot static int scan_continue(MDBX_cursor *mc, MDBX_predicate_func predicate, v
   int rc;
   switch (turn_op) {
   case MDBX_NEXT:
+  case MDBX_NEXT_DUP:
   case MDBX_NEXT_NODUP:
     for (;;) {
       rc = predicate(context, key, value, arg);
       if (rc != MDBX_RESULT_FALSE)
         return rc;
       rc = outer_next(mc, key, value, turn_op);
-      if (unlikely(rc != MDBX_SUCCESS))
-        return (rc == MDBX_NOTFOUND) ? MDBX_RESULT_FALSE : rc;
+      if (unlikely(rc != MDBX_SUCCESS)) {
+        /* The z_eof_hard flag of a failed next-op is internal state and must not be exposed to outer code,
+         * exactly as cursor_ops() and mdbx_cursor_bunch_delete() clear it: the cursor stays positioned on
+         * the last element, but with the flag the subsequent mdbx_cursor_del() refused with MDBX_ENODATA
+         * and MDBX_PREV returned the last record again (issue #707). */
+        eof_hard_clear(mc);
+        eof_hard_clear(&((cursor_couple_t *)mc)->inner.cursor);
+        return (rc == MDBX_NOTFOUND || rc == MDBX_ENODATA) ? MDBX_RESULT_FALSE : rc;
+      }
     }
 
   case MDBX_PREV:
+  case MDBX_PREV_DUP:
   case MDBX_PREV_NODUP:
     for (;;) {
       rc = predicate(context, key, value, arg);
@@ -11635,32 +11644,8 @@ __hot static int scan_continue(MDBX_cursor *mc, MDBX_predicate_func predicate, v
         return rc;
       rc = outer_prev(mc, key, value, turn_op);
       if (unlikely(rc != MDBX_SUCCESS))
-        return (rc == MDBX_NOTFOUND) ? MDBX_RESULT_FALSE : rc;
+        return (rc == MDBX_NOTFOUND || rc == MDBX_ENODATA) ? MDBX_RESULT_FALSE : rc;
     }
-
-  case MDBX_NEXT_DUP:
-    if (mc->subcur)
-      for (;;) {
-        rc = predicate(context, key, value, arg);
-        if (rc != MDBX_RESULT_FALSE)
-          return rc;
-        rc = inner_next(&mc->subcur->cursor, value);
-        if (unlikely(rc != MDBX_SUCCESS))
-          return (rc == MDBX_NOTFOUND || rc == MDBX_ENODATA) ? MDBX_RESULT_FALSE : rc;
-      }
-    return MDBX_RESULT_FALSE;
-
-  case MDBX_PREV_DUP:
-    if (mc->subcur)
-      for (;;) {
-        rc = predicate(context, key, value, arg);
-        if (rc != MDBX_RESULT_FALSE)
-          return rc;
-        rc = inner_prev(&mc->subcur->cursor, value);
-        if (unlikely(rc != MDBX_SUCCESS))
-          return (rc == MDBX_NOTFOUND || rc == MDBX_ENODATA) ? MDBX_RESULT_FALSE : rc;
-      }
-    return MDBX_RESULT_FALSE;
 
   default:
     for (;;) {
@@ -13261,7 +13246,7 @@ __cold int mdbx_env_resurrect_after_fork(MDBX_env *env) {
 
   if (env->txn)
     txn_abort_after_resurrect(env->basal_txn);
-  env->registered_reader_pid = 0;
+  env->registered_livepid = 0;
   int rc = env_close(env, true);
   env->signature.weak = env_signature;
   if (likely(rc == MDBX_SUCCESS)) {
@@ -13523,7 +13508,7 @@ __must_check_result static int env_info_snap(const MDBX_env *env, const MDBX_txn
         const txnid_t txnid = safe64_read(&lck->rdt[i].txnid);
         if (overall_latter_reader_txnid > txnid)
           overall_latter_reader_txnid = txnid;
-        if (pid == env->registered_reader_pid && self_latter_reader_txnid > txnid)
+        if (pid == env->registered_livepid && self_latter_reader_txnid > txnid)
           self_latter_reader_txnid = txnid;
       }
     }
@@ -14166,10 +14151,10 @@ __cold int mdbx_thread_register(const MDBX_env *env) {
   eASSERT0(env, (env->flags & (MDBX_NOSTICKYTHREADS | ENV_TXKEY)) == ENV_TXKEY);
   reader_slot_t *slot = thread_rthc_get(env->me_txkey);
   if (unlikely(slot != nullptr)) {
-    eASSERT0(env, atomic_load_pid(&slot->pid, mo_Relaxed) == env->registered_reader_pid);
-    eASSERT1(env, env->registered_reader_pid == osal_getpid());
+    eASSERT0(env, atomic_load_pid(&slot->pid, mo_Relaxed) == env->registered_livepid);
+    eASSERT1(env, env->registered_livepid == osal_getpid());
     eASSERT1(env, slot->tid.weak == osal_thread_self());
-    if (unlikely(atomic_load_pid(&slot->pid, mo_Relaxed) != env->registered_reader_pid))
+    if (unlikely(atomic_load_pid(&slot->pid, mo_Relaxed) != env->registered_livepid))
       return LOG_IFERR(MDBX_BAD_RSLOT);
     return MDBX_RESULT_TRUE /* already registered */;
   }
@@ -14195,8 +14180,8 @@ __cold int mdbx_thread_unregister(const MDBX_env *env) {
   if (unlikely(slot == nullptr))
     return MDBX_RESULT_TRUE /* not registered */;
 
-  eASSERT0(env, atomic_load_pid(&slot->pid, mo_Relaxed) == env->registered_reader_pid);
-  if (unlikely(atomic_load_pid(&slot->pid, mo_Relaxed) != env->registered_reader_pid ||
+  eASSERT0(env, atomic_load_pid(&slot->pid, mo_Relaxed) == env->registered_livepid);
+  if (unlikely(atomic_load_pid(&slot->pid, mo_Relaxed) != env->registered_livepid ||
                slot->tid.weak != osal_thread_self()))
     return LOG_IFERR(MDBX_BAD_RSLOT);
 
@@ -27771,7 +27756,7 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
         const reader_slot_t *const own = thread_rthc_get(env->me_txkey);
         const size_t snap_nreaders = rdt_count(env, lck);
         for (size_t i = 0; i < snap_nreaders; ++i) {
-          if (lck->rdt[i].pid.weak == (size_t)env->registered_reader_pid &&
+          if (lck->rdt[i].pid.weak == (size_t)env->registered_livepid &&
               (&lck->rdt[i] != own || safe64_read(&lck->rdt[i].txnid) < SAFE64_INVALID_THRESHOLD)) {
             /* the base address of the mapping can't be changed since the other
              * reader thread from this process may start reading at any time,
@@ -32725,17 +32710,17 @@ void env_clear_incore_cache(const MDBX_env *const env) {
  * Остальной функционал реализуется отдельно посредством файловых блокировок:
  *  - Первоначальный захват БД в режиме exclusive/shared и последующий перевод
  *    в операционный режим, функции lck_seize() и lck_downgrade().
- *  - Проверка присутствие процессов-читателей,
- *    т.е. функции lck_rpid_set(), lck_rpid_clear() и lck_rpid_check().
+ *  - Проверка присутствия процессов, работающих с БД,
+ *    т.е. функции lck_livepid_set(), lck_livepid_clear() и lck_livepid_check().
  *
  * Для блокировки файлов используется fcntl(F_SETLK), так как:
  *  - lockf() оперирует только эксклюзивной блокировкой и требует
  *    открытия файла в RW-режиме.
  *  - flock() не гарантирует атомарности при смене блокировок
  *    и оперирует только всем файлом целиком.
- *  - Для контроля процессов-читателей используются однобайтовые
+ *  - Для контроля процессов, работающих с БД, используются однобайтовые
  *    range-блокировки lck-файла посредством fcntl(F_SETLK). При этом
- *    в качестве позиции используется pid процесса-читателя.
+ *    в качестве позиции используется pid процесса.
  *  - Для первоначального захвата и shared/exclusive выполняется блокировка
  *    основного файла БД и при успехе lck-файла.
  *
@@ -32759,7 +32744,7 @@ void env_clear_incore_cache(const MDBX_env *const env) {
  * ОПЕРАЦИОННЫЙ режим с lck-файлом:
  *   = F_RDLCK блокировка первого байта lck-файла, другие процессы не могут
  *     получить F_WRLCK и таким образом видят что БД используется.
- *   + F_WRLCK блокировка pid-байта в clk-файле после первой транзакции чтения.
+ *   + F_WRLCK блокировка pid-байта в clk-файле после открытия БД.
  *   + для НЕ-эксклюзивного режима блокировка pid-байта в dxb-файле
  *     посредством F_RDLCK или F_WRLCK, в зависимости от MDBX_RDONLY.
  *   + для ЭКСКЛЮЗИВНОГО режима блокировка pid-байта всего dxb-файла
@@ -32821,8 +32806,8 @@ int lck_op(const mdbx_filehandle_t fd, int cmd, const int lck, const off_t offse
     if (rc != -1) {
       if (cmd == op_getlk) {
         ASSERT(lock_op.l_pid != getpid());
-        /* Checks reader by pid. Returns:
-         *   MDBX_RESULT_TRUE   - if pid is live (reader holds a lock).
+        /* Checks liveness of a process working with DB, by pid. Returns:
+         *   MDBX_RESULT_TRUE   - if pid is live (the process holds a lock).
          *   MDBX_RESULT_FALSE  - if pid is dead (a lock could be placed). */
         return (lock_op.l_type == F_UNLCK) ? MDBX_RESULT_FALSE : MDBX_RESULT_TRUE;
       }
@@ -32883,7 +32868,7 @@ int osal_lockfile(mdbx_filehandle_t fd, bool wait) {
   return osal_is_sharing_violation_error(rc) ? MDBX_BUSY : rc;
 }
 
-int lck_rpid_set(MDBX_env *env) {
+int lck_livepid_set(MDBX_env *env) {
   ASSERT(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
   ASSERT(env->pid > 0);
   if (unlikely(osal_getpid() != env->pid))
@@ -32892,13 +32877,13 @@ int lck_rpid_set(MDBX_env *env) {
   return osal_is_sharing_violation_error(rc) ? MDBX_BUSY : rc;
 }
 
-int lck_rpid_clear(MDBX_env *env) {
+int lck_livepid_clear(MDBX_env *env) {
   ASSERT(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
   ASSERT(env->pid > 0);
   return lck_op(env->lck_mmap.fd, op_setlk, F_UNLCK, env->pid, 1);
 }
 
-int lck_rpid_check(MDBX_env *env, uint32_t pid) {
+int lck_livepid_check(MDBX_env *env, uint32_t pid) {
   ASSERT(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
   ASSERT(pid > 0);
   return lck_op(env->lck_mmap.fd, op_getlk, F_WRLCK, pid, 1);
@@ -33265,8 +33250,8 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_p
     if (op_setlk == F_SETLK && inprocess_neighbor && rc == MDBX_SUCCESS) {
       /* restore file-locks */
       rc = lck_op(inprocess_neighbor->lck_mmap.fd, F_SETLKW, F_RDLCK, 0, 1);
-      if (rc == MDBX_SUCCESS && inprocess_neighbor->registered_reader_pid)
-        rc = lck_rpid_set(inprocess_neighbor);
+      if (rc == MDBX_SUCCESS && inprocess_neighbor->registered_livepid)
+        rc = lck_livepid_set(inprocess_neighbor);
     }
   }
 
@@ -33431,7 +33416,7 @@ MDBX_INTERNAL int lck_ftok(int fd, const char *pathname, mdbx_ftok_t *ft) {
 }
 #endif /* MDBX_LOCKING == MDBX_LOCKING_SYSV */
 
-__cold int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
+__cold static int lck_init_flavor(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
 #if MDBX_LOCKING == MDBX_LOCKING_SYSV
   int rc = -1, semid = -1;
   /* don't initialize semaphores twice */
@@ -33477,8 +33462,13 @@ __cold int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniq
     unsigned short val_array[MDBX_LOCKING_SYSV_NSEM_WITH_SIGNATURE] = {1, 1};
     for (size_t i = 0; i < ARRAY_LENGTH(env->me_sysv_ipc.ft.signature); ++i)
       val_array[MDBX_LOCKING_SYSV_NSEM + i] = env->me_sysv_ipc.ft.signature[i];
-    if (semctl(semid, MDBX_LOCKING_SYSV_NSEM_WITH_SIGNATURE, SETALL, val_array))
-      return errno;
+    if (semctl(semid, MDBX_LOCKING_SYSV_NSEM_WITH_SIGNATURE, SETALL, val_array)) {
+      rc = errno;
+      /* The set is not stored into env yet, so lck_destroy() will not remove it. */
+      if (semctl(semid, MDBX_LOCKING_SYSV_NSEM_WITH_SIGNATURE, IPC_RMID))
+        ERROR("sysv-ipc: semctl(semid = %d, IPC_RMID) failed: %d, %s", semid, errno, strerror(errno));
+      return rc;
+    }
   } else {
     semid = semget(env->me_sysv_ipc.ft.key, MDBX_LOCKING_SYSV_NSEM_WITH_SIGNATURE, 0);
     if (unlikely(semid < 0)) {
@@ -33594,6 +33584,29 @@ bailout:
 #else
 #error "FIXME"
 #endif /* MDBX_LOCKING > 0 */
+}
+
+/* The liveness byte is taken here at DB open, for every opener regardless
+ * of whether it will read or write, and released on close by rthc_drown()
+ * (the semantics and its coarseness - see lck_livepid_check() in lck.h). */
+__cold int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
+  int rc = lck_init_flavor(env, inprocess_neighbor, global_uniqueness_flag);
+  /* The liveness byte is taken unconditionally: for the classic per-process
+   * F_SETLK (chosen one-shot by choice_fcntl()) a second hold of the same
+   * byte is idempotent (a self-replace), so even concurrent opens under
+   * MDBX_DBG_LEGACY_MULTIOPEN cannot leave the process without it. Under
+   * OFD locks a sibling's second F_SETLK would self-conflict with
+   * MDBX_BUSY — the normal (non-legacy) configuration refuses duplicate
+   * envs before reaching here, so the path is unreachable there; the only
+   * escape is the flag switched on after the one-shot choice has already
+   * selected OFD, and then the open fails with MDBX_BUSY exactly as the
+   * pre-change reader registration did. */
+  if (likely(rc == MDBX_SUCCESS)) {
+    rc = lck_livepid_set(env);
+    if (likely(rc == MDBX_SUCCESS))
+      env->registered_livepid = env->pid;
+  }
+  return rc;
 }
 
 __cold static int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const int err) {
@@ -34427,7 +34440,6 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
 }
 
 int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
-  (void)env;
   (void)inprocess_neighbor;
   (void)global_uniqueness_flag;
   if (imports.SetFileIoOverlappedRange && !(env->flags & MDBX_RDONLY)) {
@@ -34444,7 +34456,13 @@ int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_
     if (token != INVALID_HANDLE_VALUE)
       CloseHandle(token);
   }
-  return MDBX_SUCCESS;
+  /* The liveness indication is taken at DB open, decoupled from the reader
+   * registration. On Windows there is no byte: lck_livepid_set() is a
+   * no-op and the liveness check is OpenProcess()-based on demand. */
+  int rc = lck_livepid_set(env);
+  if (likely(rc == MDBX_SUCCESS))
+    env->registered_livepid = env->pid;
+  return rc;
 }
 
 int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_pid_t current_pid) {
@@ -34466,25 +34484,30 @@ int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_pid_t cu
 }
 
 /*----------------------------------------------------------------------------*/
-/* reader checking (by pid) */
+/* liveness checking of a process working with DB (by pid) */
 
-int lck_rpid_set(MDBX_env *env) {
+int lck_livepid_set(MDBX_env *env) {
   (void)env;
   return MDBX_SUCCESS;
 }
 
-int lck_rpid_clear(MDBX_env *env) {
+int lck_livepid_clear(MDBX_env *env) {
   (void)env;
   return MDBX_SUCCESS;
 }
 
-/* Checks reader by pid.
+/* Checks whether the process working with DB is alive, by pid.
+ *
+ * Windows has no byte: the probe is the pid existence (OpenProcess() +
+ * WaitForSingleObject()), so a live process with a re-used pid reads as
+ * alive as well - the same coarseness as the POSIX byte, see
+ * lck_livepid_check() in lck.h.
  *
  * Returns:
- *   MDBX_RESULT_TRUE, if pid is live (unable to acquire lock)
- *   MDBX_RESULT_FALSE, if pid is dead (lock acquired)
+ *   MDBX_RESULT_TRUE, if the pid is running
+ *   MDBX_RESULT_FALSE, if the process is dead (not working with DB)
  *   or otherwise the errcode. */
-int lck_rpid_check(MDBX_env *env, uint32_t pid) {
+int lck_livepid_check(MDBX_env *env, uint32_t pid) {
   (void)env;
   HANDLE hProcess = OpenProcess(SYNCHRONIZE, FALSE, pid);
   int rc;
@@ -34540,13 +34563,13 @@ bool dxb_shrink_attempt_allowed(MDBX_env *env) {
    * its environment is in use. If at least one foreign live process is found,
    * the shrink cannot succeed right now — skip the attempt entirely instead of
    * walking the expensive dxb_resize() path just to defer.
-   * Stale slots of dead processes are filtered out by lck_rpid_check(). */
+   * Stale slots of dead processes are filtered out by lck_livepid_check(). */
   const lck_t *const lck = env->lck_mmap.lck;
   if (likely(lck)) {
     const size_t nreaders = rdt_count(env, lck);
     for (size_t i = 0; i < nreaders; ++i) {
       const mdbx_pid_t pid = atomic_load_pid(&lck->rdt[i].pid, mo_AcquireRelease);
-      if (pid && pid != env->pid && lck_rpid_check(env, pid) == MDBX_RESULT_TRUE) {
+      if (pid && pid != env->pid && lck_livepid_check(env, pid) == MDBX_RESULT_TRUE) {
         MPROBE_WATCH(dxb_shrink_foreign_process, 1);
         return false;
       }
@@ -35764,15 +35787,6 @@ bsr_t mvcc_bind_slot(MDBX_env *env) {
     return result;
   }
 
-  if (unlikely(env->registered_reader_pid != env->pid)) {
-    result.err = lck_rpid_set(env);
-    if (unlikely(result.err != MDBX_SUCCESS)) {
-      lck_rdt_unlock(env);
-      return result;
-    }
-    env->registered_reader_pid = env->pid;
-  }
-
   result.err = MDBX_SUCCESS;
   size_t slot, nreaders;
   while (1) {
@@ -35808,7 +35822,7 @@ bsr_t mvcc_bind_slot(MDBX_env *env) {
   lck_rdt_unlock(env);
 
   if (likely(env->flags & ENV_TXKEY)) {
-    eASSERT0(env, env->registered_reader_pid == env->pid);
+    eASSERT0(env, env->registered_livepid == env->pid);
     thread_rthc_set(env->me_txkey, result.slot);
   }
   return result;
@@ -35840,7 +35854,7 @@ MDBX_MAYBE_UNUSED __hot orsi_ro_t mvcc_snapshot_oldest_ro(const MDBX_txn *const 
     jitter4testing(true);
     const txnid_t reader_txnid = safe64_read(&lck->rdt[i].txnid);
     result.oldest_txnid = (result.oldest_txnid > reader_txnid) ? reader_txnid : result.oldest_txnid;
-    if (pid == txn->env->registered_reader_pid && result.thisprocess_oldest_txnid > reader_txnid)
+    if (pid == txn->env->registered_livepid && result.thisprocess_oldest_txnid > reader_txnid)
       result.thisprocess_oldest_txnid = reader_txnid;
   }
 
@@ -35971,7 +35985,7 @@ pgno_t mvcc_largest_this(MDBX_env *env, pgno_t largest) {
   const size_t snap_nreaders = rdt_count(env, lck);
   for (size_t i = 0; i < snap_nreaders; ++i) {
   retry:
-    if (atomic_load_pid(&lck->rdt[i].pid, mo_AcquireRelease) == env->registered_reader_pid) {
+    if (atomic_load_pid(&lck->rdt[i].pid, mo_AcquireRelease) == env->registered_livepid) {
       /* jitter4testing(true); */
       const pgno_t snap_pages = atomic_load32(&lck->rdt[i].snapshot_pages_used, mo_Relaxed);
       const txnid_t snap_txnid = safe64_read(&lck->rdt[i].txnid);
@@ -36054,13 +36068,16 @@ __cold int mvcc_cleanup_dead(MDBX_env *env, int rdt_locked, int *dead) {
     if (!pid_insert(pids, pid))
       continue /* such pid already processed */;
 
-    int err = lck_rpid_check(env, pid);
+    /* The coarser liveness (see lck_livepid_check() in lck.h): a slot of a
+     * dead process whose pid was re-used by a live opener stays until that
+     * opener closes. */
+    int err = lck_livepid_check(env, pid);
     if (err == MDBX_RESULT_TRUE)
       continue /* reader is live */;
 
     if (err != MDBX_SUCCESS) {
       rc = err;
-      break /* lck_rpid_check() failed */;
+      break /* lck_livepid_check() failed */;
     }
 
     /* stale reader found */
@@ -36073,7 +36090,7 @@ __cold int mvcc_cleanup_dead(MDBX_env *env, int rdt_locked, int *dead) {
 
       rdt_locked = -1;
       if (err == MDBX_RESULT_TRUE) {
-        /* mutex recovered, the mdbx_ipclock_failed() checked all readers */
+        /* mutex recovered, the osal_ipclock_failed() checked all readers */
         rc = MDBX_RESULT_TRUE;
         break;
       }
@@ -36082,7 +36099,7 @@ __cold int mvcc_cleanup_dead(MDBX_env *env, int rdt_locked, int *dead) {
       if (lck->rdt[i].pid.weak != (size_t)pid)
         continue;
 
-      err = lck_rpid_check(env, pid);
+      err = lck_livepid_check(env, pid);
       if (MDBX_IS_ERROR(err)) {
         rc = err;
         break;
@@ -40279,8 +40296,8 @@ __cold static int rthc_drown(MDBX_env *const env) {
       }
       if (cleaned)
         atomic_store32(&env->lck_mmap.lck->rdt_refresh_flag, true, mo_Relaxed);
-      if (env->registered_reader_pid && env->lck_mmap.fd != INVALID_HANDLE_VALUE) {
-        int err = lck_rpid_clear(env);
+      if (env->registered_livepid && env->lck_mmap.fd != INVALID_HANDLE_VALUE) {
+        int err = lck_livepid_clear(env);
         rc = rc ? rc : err;
       }
     }
@@ -45392,7 +45409,7 @@ MDBX_MAYBE_UNUSED static inline bool is_ro_txn(MDBX_txn *txn) {
 
 static __noinline int ro_slot_mismatch_pid(MDBX_txn *txn, const mdbx_pid_t snap_slot_pid) {
   mdbx_pid_t current_pid = osal_getpid();
-  if (current_pid == txn->env->registered_reader_pid)
+  if (current_pid == txn->env->registered_livepid)
     ERROR("readonly-transaction %p mvcc %" PRIu64 " was unexpectedly ousted (expectd pid %zu, seen %zu)",
           __Wpedantic_format_voidptr(txn), txn->txnid, (size_t)current_pid, (size_t)snap_slot_pid);
   else
@@ -45404,7 +45421,7 @@ static __noinline int ro_slot_mismatch_pid(MDBX_txn *txn, const mdbx_pid_t snap_
 
 static inline int ro_slot_checkpid(MDBX_txn *txn) {
   const mdbx_pid_t snap_slot_pid = ro_slot_pid(txn->ro.slot);
-  if (likely(snap_slot_pid == txn->env->registered_reader_pid)) {
+  if (likely(snap_slot_pid == txn->env->registered_livepid)) {
     tASSERT0(txn, snap_slot_pid == osal_getpid());
     if ((txn->flags & MDBX_TXN_FINISHED) == 0)
       tASSERT0(txn, ro_slot_tid(txn->ro.slot) == ((txn->env->flags & MDBX_NOSTICKYTHREADS) ? 0 : osal_thread_self()) ||
@@ -45426,8 +45443,8 @@ static int ro_slot_alloc(MDBX_txn *txn) {
     reader_slot_t *slot = thread_rthc_get(env->me_txkey);
     if (likely(slot)) {
       const mdbx_pid_t snap_slot_pid = ro_slot_pid(slot);
-      tASSERT1(txn, env->registered_reader_pid == osal_getpid());
-      if (likely(snap_slot_pid == env->registered_reader_pid && ro_slot_txnid(slot) >= SAFE64_INVALID_THRESHOLD)) {
+      tASSERT1(txn, env->registered_livepid == osal_getpid());
+      if (likely(snap_slot_pid == env->registered_livepid && ro_slot_txnid(slot) >= SAFE64_INVALID_THRESHOLD)) {
         tASSERT1(txn, ro_slot_tid(slot) == ((env->flags & MDBX_NOSTICKYTHREADS) ? 0 : osal_thread_self()));
         txn->ro.slot = slot;
         return MDBX_SUCCESS;
@@ -46460,10 +46477,10 @@ __dll_export
         0,
         15,
         0,
-        749,
+        787,
         "", /* pre-release suffix of SemVer
-                                        0.15.0.749 */
-        {"2026-11-29T10:00:36Z", "6eb12ce01ea73aba5bc4adf798a8ca144b3e6532", "935385aae2baab90749dc4e6da5910a739a6f889", "v0.15.0-749-g935385aa"},
+                                        0.15.0.787 */
+        {"2026-12-06T12:10:38Z", "a8474959db07b7b0f5fd8bae544bf064598e1511", "07ef948fba3b55c5cdc4aff1bd1168c25a457058", "v0.15.0-787-g07ef948f"},
         sourcery};
 
 __dll_export

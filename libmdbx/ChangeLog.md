@@ -14,6 +14,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
  - Added a bilingual [documentation site](https://libmdbx.dqdkfa.ru) with a ~50-example textbook and a refined API reference.
  - Added the man page for `mdbx_defrag`, updated the other man pages and every `-h` option.
  - Added `mdbx_preopen_snapinfo_ex()` with an explicit mode of processing weak checkpoints ([#182](https://github.com/Mithril-mine/libmdbx-devel/issues/182)).
+ - Added the `MDBX_BUILD_EXAMPLES` build option; the amalgamated builds exercise the examples by default, dev builds skip them.
  - Added the `MDBX_AVOID_FTOK` build option to avoid System V IPC key collisions ([#80](https://github.com/Mithril-mine/libmdbx-devel/issues/80)).
  - Added the `MDBX_opt_shrink_retry_period` option to rate-limit futile datafile-shrink attempts ([#170](https://github.com/Mithril-mine/libmdbx-devel/issues/170)).
  - Added the non-throwing `slice::try_as_pod<T>()`, empty on a size mismatch ([#144](https://github.com/Mithril-mine/libmdbx-devel/issues/144)).
@@ -21,6 +22,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
 
 ### Changed:
 
+ - Changed stale-reader reclamation: a reused process id now keeps its slot until that opener closes.
  - **Breaking:** Changed the C++ `env::mode`/`env::durability` enums to scoped; old names stay deprecated aliases.
  - Changed the locking auto-selection to fallback to System V semaphores instead of the POSIX-2001
    mutexes, which have no recovery from a dead lock owner
@@ -139,7 +141,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
     - Fixed `mdbx_env_info_ex()` leaving the output unset on a not-open environment; zeroed now ([2/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
     - Fixed `MDBX_NEXT/PREV_MULTIPLE` without `MDBX_DUPFIXED` giving empty data and moving past the end ([3/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
     - Fixed `mdbx_estimate_range()` ignoring `begin_data`/`end_data`; `estimate_move()` erred on success ([4/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
-    - Fixed `mdbx_cursor_scan()` returning an error instead of `MDBX_RESULT_FALSE` on single-value keys ([5/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
+    - Fixed `mdbx_cursor_scan()` with the dup turn ops returning `MDBX_CORRUPTED` and skipping the predicate on single-value keys and non-DUPSORT tables ([5/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319), [#695](https://github.com/Mithril-mine/libmdbx-devel/issues/695)).
     - Fixed `MDBX_opt_txn_dp_initial` set before open being truncated to 32 bits ([6/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
     - Fixed a spurious `MDBX_READERS_FULL` right after dead reader slots were freed; now retried ([7/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
     - Fixed internal `N_TREE`/`N_DUP` flags in `mdbx_cursor_put()`/`del()` corrupting; now rejected ([8/15 of #319](https://github.com/Mithril-mine/libmdbx-devel/issues/319)).
@@ -173,6 +175,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
     - Fixed the C++ `map_handle::info` mode accessors producing undeclared `key_mode`/`value_mode` values ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)).
     - Fixed 32-bit overflow of the C++ hex and Base58 encoders' length estimation ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)).
     - Fixed the C++ `buffer_pair_spec` allocator constructor being unconditionally `noexcept` ([#551](https://github.com/Mithril-mine/libmdbx-devel/issues/551)).
+    - Fixed `mdbx_cursor_del()` and `MDBX_PREV` misbehaving after `mdbx_cursor_scan()` reached the end ([#707](https://github.com/Mithril-mine/libmdbx-devel/issues/707)).
 
  - Platform-specific:
     - Fixed the batched writes on Windows after a mid-batch write failure: the cancelled requests are now drained before the ring's resources are reused ([#449](https://github.com/Mithril-mine/libmdbx-devel/issues/449)).
@@ -217,6 +220,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
     - Fixed tool loggers crashing on a null format and `mdbx_load` ctype calls on high-bit bytes ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)).
     - Fixed `mdbx_copy` options not clustering and SIGINT/SIGTERM being silently swallowed ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)).
     - Fixed `mdbx_chk` exiting with 3 instead of the documented interrupted code on a signal ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)).
+    - Fixed `mdbx_dump` reporting success on a failed write of the dump output.
 
  - C++ API:
     - Fixed binding a non-owning handle from an owning temporary leaking it; now a compile error ([#77](https://github.com/Mithril-mine/libmdbx-devel/issues/77), [#121](https://github.com/Mithril-mine/libmdbx-devel/issues/121)).
@@ -244,6 +248,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
  - Resource leaks:
     - Fixed four transaction error paths leaking table handles or promoting wrong geometry values ([#105](https://github.com/Mithril-mine/libmdbx-devel/issues/105)).
     - Fixed a memory leak on a zero-length table name.
+    - Fixed a failed open with System V locking leaking a semaphore set and blocking later opens.
 
  - Minor:
     - Fixed `mdbx_strerror()` having no message for `MDBX_BACKLOG_DEPLETED`, crashing error handlers ([#96](https://github.com/Mithril-mine/libmdbx-devel/issues/96)).
@@ -251,6 +256,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
 
 ### Appreciations:
 
+ - [AskAlexSharov](https://github.com/AskAlexSharov) for fixing the System V locking semaphore-set leak on a failed open, and for reporting the inconsistent cursor state after `mdbx_cursor_scan()` reached the end of the data.
  - [azhmur](https://github.com/azhmur) for reporting the `mdbx_cursor_get()` defect with the `MDBX_TO_*_GREATER_*` operations on DUPSORT tables, with a reproducer and the fix suggestion.
  - [Andrea Lanfranchi](https://github.com/AndreaLanfranchi) for extensive bug reporting and assistance with fixing most of the issues below.
  - [Omar Gylyjov](https://github.com/dahiAbi) for reporting and fixing the Android database-open failure.

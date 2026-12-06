@@ -1,6 +1,6 @@
 # libmdbx — agent guide (amalgamated package)
 
-_Package: v0.15.0-749-g935385aa (2026-11-29T10:00:36Z)_
+_Package: v0.15.0-787-g07ef948f (2026-12-06T12:10:38Z)_
 
 > **Who this file is for:** AI agents helping users of the **amalgamated**
 > libmdbx package — embedding, integration, building and debugging scenarios.

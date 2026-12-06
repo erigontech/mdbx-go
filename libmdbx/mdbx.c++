@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-787-g07ef948f at 2026-12-06T12:10:38Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -783,9 +783,9 @@ struct MDBX_env {
   mdbx_atomic_uint32_t *dbi_seqs; /* array of dbi sequence numbers */
   unsigned maxgc_large1page;      /* Number of pgno_t fit in a single large page */
   unsigned maxgc_per_branch;
-  mdbx_pid_t registered_reader_pid; /* have liveness lock in reader table */
-  void *userctx;                    /* User-settable context */
-  MDBX_hsr_func hsr_callback;       /* Callback for kicking laggard readers */
+  mdbx_pid_t registered_livepid; /* have liveness lock (process working with DB) */
+  void *userctx;                 /* User-settable context */
+  MDBX_hsr_func hsr_callback;    /* Callback for kicking laggard readers */
   size_t madv_threshold;
 
   struct {

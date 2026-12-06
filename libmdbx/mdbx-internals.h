@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-787-g07ef948f at 2026-12-06T12:10:38Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -24,7 +24,7 @@
 
 #define xMDBX_ALLOY 1 /* alloyed build */
 
-#define MDBX_BUILD_SOURCERY bec7b61ec763b91c28e309c502538e19dda5f1cf697a396ab169a4c25463a258_v0_15_0_749_g935385aa
+#define MDBX_BUILD_SOURCERY 151e405d9171c31c02c56b2b6b111584cd0ce376083cf66740c95860e7ad006e_v0_15_0_787_g07ef948f
 
 #define LIBMDBX_INTERNALS
 #define MDBX_DEPRECATED
