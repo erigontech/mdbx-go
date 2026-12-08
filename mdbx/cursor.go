@@ -8,6 +8,7 @@ package mdbx
 import "C"
 import (
 	"errors"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -555,6 +556,49 @@ func (c *Cursor) Count() (uint64, error) {
 		return 0, operrno("mdbx_cursor_count", r.err)
 	}
 	return uint64(r.val), nil
+}
+
+// ColdPages finds the pages a Put of each pair would read from disk, without page faults. It walks the cursor's
+// tree toward keys[i] and, for a DupSort key with a nested tree, along the nested tree's first leaf and toward
+// vals[i] (or its last leaf when vals is nil). It appends the first non-resident page of each path to pgnos and i to
+// items. A path stops at its first cold page, so after reading the returned pages call again with the pairs in
+// items to go deeper. Page p is at offset p * page size in the database file. The cursor is left unpositioned.
+func (c *Cursor) ColdPages(keys, vals [][]byte, pgnos, items []uint32) ([]uint32, []uint32, error) {
+	if len(keys) == 0 {
+		return pgnos, items, nil
+	}
+	size := 0
+	for i, k := range keys {
+		size += len(k)
+		if vals != nil {
+			size += len(vals[i])
+		}
+	}
+	buf := make([]byte, 0, size+1)
+	lens := make([]uint32, 2*len(keys))
+	for i, k := range keys {
+		buf = append(buf, k...)
+		lens[2*i] = uint32(len(k))
+		if vals != nil {
+			buf = append(buf, vals[i]...)
+			lens[2*i+1] = uint32(len(vals[i]))
+		}
+	}
+	buf = append(buf, 0) // keeps &buf[0] valid when all keys are empty
+	withVals := C.int(0)
+	if vals != nil {
+		withVals = 1
+	}
+	n := len(pgnos)
+	capacity := 3 * len(keys) // at most three paths per pair
+	pgnos, items = slices.Grow(pgnos, capacity), slices.Grow(items, capacity)
+	outPgnos, outItems := pgnos[n:n+capacity], items[n:n+capacity]
+	r := C.mdbxgo_cold_pages(c._c, (*C.char)(unsafe.Pointer(&buf[0])), (*C.uint32_t)(unsafe.Pointer(&lens[0])), C.size_t(len(keys)), withVals,
+		(*C.uint32_t)(unsafe.Pointer(&outPgnos[0])), (*C.uint32_t)(unsafe.Pointer(&outItems[0])), C.size_t(capacity))
+	if r.err != success {
+		return pgnos[:n], items[:n], operrno("mdbxgo_cold_pages", r.err)
+	}
+	return pgnos[:n+int(r.val)], items[:n+int(r.val)], nil
 }
 
 var cursorPool = sync.Pool{

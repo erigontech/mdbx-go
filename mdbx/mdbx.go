@@ -140,6 +140,8 @@ package mdbx
 
 #define MDBX_BUILD_FLAGS "${CFLAGS}"
 #include "../libmdbx/mdbx.c"
+#include "mdbxgo.h"
+#include "coldpages.h"
 
 // With _GNU_SOURCE, glibc 2.38+ headers bind strtol and sscanf to their C23
 // versions, so the binary would not load on older glibc. libmdbx needs neither
