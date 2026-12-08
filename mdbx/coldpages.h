@@ -29,8 +29,15 @@ static bool mdbxgo_resident(const void *addr, size_t len) {
 }
 #endif
 
+/* Residency of recently checked pages: the branch pages that most paths share then cost one mincore per call. */
+#define MDBXGO_SEEN 1024
+typedef struct {
+  pgno_t pgno[MDBXGO_SEEN]; /* 0 is a meta page, so it marks an empty slot */
+  bool cold[MDBXGO_SEEN];
+} mdbxgo_seen;
+
 /* Like page_get_unchecked, but never reads a mapped page that is not resident: then it sets *cold. */
-static page_t *mdbxgo_page_nofault(MDBX_txn *txn, pgno_t pgno, bool *cold) {
+static page_t *mdbxgo_page_nofault(MDBX_txn *txn, pgno_t pgno, mdbxgo_seen *seen, bool *cold) {
   *cold = false;
   if (unlikely(pgno < NUM_METAS || pgno >= txn->geo.first_unallocated))
     return nullptr;
@@ -48,7 +55,12 @@ static page_t *mdbxgo_page_nofault(MDBX_txn *txn, pgno_t pgno, bool *cold) {
     } while (unlikely(spiller));
   }
   page_t *mp = pgno2page(txn->env, pgno);
-  if (!mdbxgo_resident(mp, txn->env->ps)) {
+  const size_t slot = pgno % MDBXGO_SEEN;
+  if (seen->pgno[slot] != pgno) {
+    seen->pgno[slot] = pgno;
+    seen->cold[slot] = !mdbxgo_resident(mp, txn->env->ps);
+  }
+  if (seen->cold[slot]) {
     *cold = true;
     return mp;
   }
@@ -62,13 +74,13 @@ typedef struct {
 
 /* Walks mc's tree from the root like tree_search: toward key, or along the first or last child (Z_FIRST, Z_LAST).
  * Stops at the first non-resident page; when there is none, mc points at the leaf. */
-static mdbxgo_path mdbxgo_cold_path(MDBX_cursor *mc, const MDBX_val *key, int edge) {
+static mdbxgo_path mdbxgo_cold_path(MDBX_cursor *mc, const MDBX_val *key, int edge, mdbxgo_seen *seen) {
   mdbxgo_path r = {0, MDBX_SUCCESS};
   pgno_t pgno = mc->tree->root;
   mc->top_and_stash = -1;
   for (;;) {
     bool cold;
-    page_t *mp = mdbxgo_page_nofault(mc->txn, pgno, &cold);
+    page_t *mp = mdbxgo_page_nofault(mc->txn, pgno, seen, &cold);
     if (unlikely(!mp)) {
       r.err = MDBX_CORRUPTED;
       return r;
@@ -115,6 +127,8 @@ mdbxgo_size_result mdbxgo_cold_pages(MDBX_cursor *mc, const char *buf, const uin
   }
   if (mc->tree->root == P_INVALID)
     return res;
+  mdbxgo_seen seen;
+  memset(&seen, 0, sizeof(seen));
   size_t off = 0;
   for (size_t i = 0; i < n && res.val < cap; i++) {
     MDBX_val key = {(void *)(buf + off), lens[2 * i]};
@@ -122,7 +136,7 @@ mdbxgo_size_result mdbxgo_cold_pages(MDBX_cursor *mc, const char *buf, const uin
     MDBX_val val = {(void *)(buf + off), lens[2 * i + 1]};
     off += val.iov_len;
 
-    mdbxgo_path r = mdbxgo_cold_path(mc, &key, 0);
+    mdbxgo_path r = mdbxgo_cold_path(mc, &key, 0, &seen);
     if (unlikely(r.err != MDBX_SUCCESS))
       goto bailout;
     if (mdbxgo_emit(r, (uint32_t)i, pgnos, items, cap, &res.val) || !mc->subcur)
@@ -136,12 +150,12 @@ mdbxgo_size_result mdbxgo_cold_pages(MDBX_cursor *mc, const char *buf, const uin
     if (unlikely(r.err != MDBX_SUCCESS))
       goto bailout;
     MDBX_cursor *inner = &mc->subcur->cursor;
-    r = mdbxgo_cold_path(inner, nullptr, Z_FIRST);
+    r = mdbxgo_cold_path(inner, nullptr, Z_FIRST, &seen);
     if (unlikely(r.err != MDBX_SUCCESS))
       goto bailout;
     if (mdbxgo_emit(r, (uint32_t)i, pgnos, items, cap, &res.val))
       continue;
-    r = with_vals ? mdbxgo_cold_path(inner, &val, 0) : mdbxgo_cold_path(inner, nullptr, Z_LAST);
+    r = with_vals ? mdbxgo_cold_path(inner, &val, 0, &seen) : mdbxgo_cold_path(inner, nullptr, Z_LAST, &seen);
     if (unlikely(r.err != MDBX_SUCCESS))
       goto bailout;
     mdbxgo_emit(r, (uint32_t)i, pgnos, items, cap, &res.val);
