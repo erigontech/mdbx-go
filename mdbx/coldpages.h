@@ -36,7 +36,8 @@ typedef struct {
   bool cold[MDBXGO_SEEN];
 } mdbxgo_seen;
 
-/* Like page_get_unchecked, but never reads a mapped page that is not resident: then it sets *cold. */
+/* Like page_get_unchecked, but never reads a mapped page that is not resident: then it sets *cold. Without seen the
+ * page is taken as resident. */
 static page_t *mdbxgo_page_nofault(MDBX_txn *txn, pgno_t pgno, mdbxgo_seen *seen, bool *cold) {
   *cold = false;
   if (unlikely(pgno < NUM_METAS || pgno >= txn->geo.first_unallocated))
@@ -55,14 +56,16 @@ static page_t *mdbxgo_page_nofault(MDBX_txn *txn, pgno_t pgno, mdbxgo_seen *seen
     } while (unlikely(spiller));
   }
   page_t *mp = pgno2page(txn->env, pgno);
-  const size_t slot = pgno % MDBXGO_SEEN;
-  if (seen->pgno[slot] != pgno) {
-    seen->pgno[slot] = pgno;
-    seen->cold[slot] = !mdbxgo_resident(mp, txn->env->ps);
-  }
-  if (seen->cold[slot]) {
-    *cold = true;
-    return mp;
+  if (seen) {
+    const size_t slot = pgno % MDBXGO_SEEN;
+    if (seen->pgno[slot] != pgno) {
+      seen->pgno[slot] = pgno;
+      seen->cold[slot] = !mdbxgo_resident(mp, txn->env->ps);
+    }
+    if (seen->cold[slot]) {
+      *cold = true;
+      return mp;
+    }
   }
   return likely(mp->pgno == pgno) ? mp : nullptr;
 }
@@ -72,15 +75,17 @@ typedef struct {
   int err;
 } mdbxgo_path;
 
-/* Walks mc's tree from the root like tree_search: toward key, or along the first or last child (Z_FIRST, Z_LAST).
- * Stops at the first non-resident page; when there is none, mc points at the leaf. */
-static mdbxgo_path mdbxgo_cold_path(MDBX_cursor *mc, const MDBX_val *key, int edge, mdbxgo_seen *seen) {
+/* Walks mc's tree from page `from` (the root when 0) like tree_search: toward key, or along the first or last child
+ * (Z_FIRST, Z_LAST). Stops at the first non-resident page; when there is none, mc points at the leaf. A trusted `from`
+ * was just read by the caller, so its residency is not checked. */
+static mdbxgo_path mdbxgo_cold_path(MDBX_cursor *mc, const MDBX_val *key, int edge, pgno_t from, bool trusted,
+                                    mdbxgo_seen *seen) {
   mdbxgo_path r = {0, MDBX_SUCCESS};
-  pgno_t pgno = mc->tree->root;
+  pgno_t pgno = from ? from : mc->tree->root;
   mc->top_and_stash = -1;
   for (;;) {
     bool cold;
-    page_t *mp = mdbxgo_page_nofault(mc->txn, pgno, seen, &cold);
+    page_t *mp = mdbxgo_page_nofault(mc->txn, pgno, trusted && mc->top < 0 ? nullptr : seen, &cold);
     if (unlikely(!mp)) {
       r.err = MDBX_CORRUPTED;
       return r;
@@ -102,19 +107,14 @@ static mdbxgo_path mdbxgo_cold_path(MDBX_cursor *mc, const MDBX_val *key, int ed
   }
 }
 
-static bool mdbxgo_emit(mdbxgo_path r, uint32_t item, uint32_t *pgnos, uint32_t *items, size_t cap, size_t *n) {
-  if (!r.cold)
-    return false;
-  if (*n < cap) {
-    pgnos[*n] = r.cold;
-    items[*n] = item;
-    *n += 1;
-  }
-  return true;
-}
+/* Paths of one pair, in the order a Put reads them. */
+enum { MDBXGO_MAIN, MDBXGO_NESTED_FIRST, MDBXGO_NESTED_VALUE };
 
-mdbxgo_size_result mdbxgo_cold_pages(MDBX_cursor *mc, const char *buf, const uint32_t *lens, size_t n, int with_vals,
-                                     uint32_t *pgnos, uint32_t *items, size_t cap) {
+/* For each pair in active[0..n), resumes its walk at start[item] in path phase[item] and stops at the first cold page.
+ * Writes the pairs still cold to active[0..m) and their cold pages to pgnos[0..m), and returns m. */
+mdbxgo_size_result mdbxgo_cold_pages(MDBX_cursor *mc, const char *buf, const uint64_t *offs, const uint32_t *lens,
+                                     int with_vals, uint32_t *start, uint32_t *nested, uint8_t *phase, uint32_t *active,
+                                     size_t n, uint32_t *pgnos) {
   mdbxgo_size_result res = {MDBX_SUCCESS, 0};
   if (unlikely(mc->txn->flags & MDBX_TXN_BLOCKED)) {
     res.err = MDBX_BAD_TXN;
@@ -129,40 +129,51 @@ mdbxgo_size_result mdbxgo_cold_pages(MDBX_cursor *mc, const char *buf, const uin
     return res;
   mdbxgo_seen seen;
   memset(&seen, 0, sizeof(seen));
-  size_t off = 0;
-  for (size_t i = 0; i < n && res.val < cap; i++) {
-    MDBX_val key = {(void *)(buf + off), lens[2 * i]};
-    off += key.iov_len;
-    MDBX_val val = {(void *)(buf + off), lens[2 * i + 1]};
-    off += val.iov_len;
-
-    mdbxgo_path r = mdbxgo_cold_path(mc, &key, 0, &seen);
-    if (unlikely(r.err != MDBX_SUCCESS))
-      goto bailout;
-    if (mdbxgo_emit(r, (uint32_t)i, pgnos, items, cap, &res.val) || !mc->subcur)
-      continue;
-
-    /* A put into a DUPSORT key with a nested tree also reads the tree's first leaf, then seeks the value. */
-    const sfr_t found = tree_search_foliage(mc, &key);
-    if (!found.exact || (node_flags(found.node) & (N_DUP | N_TREE)) != (N_DUP | N_TREE))
-      continue;
-    r.err = cursor_dupsort_setup(mc, found.node, mc->pg[mc->top]);
-    if (unlikely(r.err != MDBX_SUCCESS))
-      goto bailout;
-    MDBX_cursor *inner = &mc->subcur->cursor;
-    r = mdbxgo_cold_path(inner, nullptr, Z_FIRST, &seen);
-    if (unlikely(r.err != MDBX_SUCCESS))
-      goto bailout;
-    if (mdbxgo_emit(r, (uint32_t)i, pgnos, items, cap, &res.val))
-      continue;
-    r = with_vals ? mdbxgo_cold_path(inner, &val, 0, &seen) : mdbxgo_cold_path(inner, nullptr, Z_LAST, &seen);
-    if (unlikely(r.err != MDBX_SUCCESS))
-      goto bailout;
-    mdbxgo_emit(r, (uint32_t)i, pgnos, items, cap, &res.val);
-    continue;
-  bailout:
-    res.err = r.err;
-    break;
+  for (size_t j = 0; j < n; j++) {
+    const uint32_t i = active[j];
+    MDBX_val key = {(void *)(buf + offs[i]), lens[2 * i]};
+    MDBX_val val = {(void *)(buf + offs[i] + key.iov_len), lens[2 * i + 1]};
+    mdbxgo_path r = {0, MDBX_SUCCESS};
+    MDBX_cursor *inner = mc->subcur ? &mc->subcur->cursor : nullptr;
+    switch (phase[i]) {
+    case MDBXGO_MAIN: {
+      r = mdbxgo_cold_path(mc, &key, 0, start[i], start[i] != 0, &seen);
+      if (r.err != MDBX_SUCCESS || r.cold || !inner)
+        break;
+      /* A put into a DUPSORT key with a nested tree also reads the tree's first leaf, then seeks the value. */
+      const sfr_t found = tree_search_foliage(mc, &key);
+      if (!found.exact || (node_flags(found.node) & (N_DUP | N_TREE)) != (N_DUP | N_TREE))
+        break;
+      r.err = cursor_dupsort_setup(mc, found.node, mc->pg[mc->top]);
+      if (r.err != MDBX_SUCCESS)
+        break;
+      nested[i] = inner->tree->root;
+      phase[i] = MDBXGO_NESTED_FIRST;
+      start[i] = 0;
+    }
+      /* fall through */
+    case MDBXGO_NESTED_FIRST:
+      r = mdbxgo_cold_path(inner, nullptr, Z_FIRST, start[i] ? start[i] : nested[i], start[i] != 0, &seen);
+      if (r.err != MDBX_SUCCESS || r.cold)
+        break;
+      phase[i] = MDBXGO_NESTED_VALUE;
+      start[i] = 0;
+      /* fall through */
+    case MDBXGO_NESTED_VALUE:
+      r = mdbxgo_cold_path(inner, with_vals ? &val : nullptr, with_vals ? 0 : Z_LAST, start[i] ? start[i] : nested[i],
+                           start[i] != 0, &seen);
+      break;
+    }
+    if (unlikely(r.err != MDBX_SUCCESS)) {
+      res.err = r.err;
+      break;
+    }
+    if (r.cold) {
+      start[i] = r.cold;
+      active[res.val] = i;
+      pgnos[res.val] = r.cold;
+      res.val += 1;
+    }
   }
   be_poor(mc);
   return res;

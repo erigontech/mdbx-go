@@ -56,12 +56,9 @@ func coldPages(t *testing.T, txn *Txn, dbi DBI, keys, vals [][]byte) []uint32 {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	pgnos, items, err := c.ColdPages(keys, vals, nil, nil)
+	pgnos, err := c.ColdPages(keys, vals).Next()
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(pgnos) != len(items) {
-		t.Fatalf("%d pages, %d items", len(pgnos), len(items))
 	}
 	return pgnos
 }

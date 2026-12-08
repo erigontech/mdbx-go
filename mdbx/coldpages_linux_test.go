@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -85,33 +84,26 @@ func TestCursorColdPagesEvicted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		keys, vals := tc.keys, tc.vals
+		probe := c.ColdPages(tc.keys, tc.vals)
+		buf := make([]byte, stat.PSize)
 		read := 0
-		for round := 0; len(keys) > 0; round++ {
-			if round > 8 {
-				t.Fatalf("still %d cold pairs after %d rounds", len(keys), round)
-			}
-			pgnos, items, err := c.ColdPages(keys, vals, nil, nil)
+		for round := 0; ; round++ {
+			pgnos, err := probe.Next()
 			if err != nil {
 				t.Fatal(err)
 			}
-			slices.Sort(pgnos)
-			pgnos = slices.Compact(pgnos)
-			buf := make([]byte, stat.PSize)
+			if len(pgnos) == 0 {
+				break
+			}
+			if round > 8 {
+				t.Fatalf("still %d cold pages after %d rounds", len(pgnos), round)
+			}
 			for _, p := range pgnos {
 				if _, err := f.ReadAt(buf, int64(p)*int64(stat.PSize)); err != nil {
 					t.Fatal(err)
 				}
 			}
 			read += len(pgnos)
-			var nextKeys, nextVals [][]byte
-			for _, i := range slices.Compact(items) {
-				nextKeys = append(nextKeys, keys[i])
-				if vals != nil {
-					nextVals = append(nextVals, vals[i])
-				}
-			}
-			keys, vals = nextKeys, nextVals
 		}
 		if read == 0 {
 			t.Fatal("no page was cold after eviction")
