@@ -558,47 +558,68 @@ func (c *Cursor) Count() (uint64, error) {
 	return uint64(r.val), nil
 }
 
-// ColdPages finds the pages a Put of each pair would read from disk, without page faults. It walks the cursor's
-// tree toward keys[i] and, for a DupSort key with a nested tree, along the nested tree's first leaf and toward
-// vals[i] (or its last leaf when vals is nil). It appends the first non-resident page of each path to pgnos and i to
-// items. A path stops at its first cold page, so after reading the returned pages call again with the pairs in
-// items to go deeper. Page p is at offset p * page size in the database file. The cursor is left unpositioned.
-func (c *Cursor) ColdPages(keys, vals [][]byte, pgnos, items []uint32) ([]uint32, []uint32, error) {
-	if len(keys) == 0 {
-		return pgnos, items, nil
-	}
-	size := 0
+// ColdPages walks, without page faults, the pages that a Put of each pair reads: the tree path toward keys[i] and, for
+// a DupSort key with a nested tree, the nested tree's first leaf and the path toward vals[i] (or its last leaf when
+// vals is nil). Each call to Next returns the first non-resident page of every path that is still cold.
+type ColdPages struct {
+	c             *Cursor
+	buf           []byte
+	offs          []uint64 // where pair i starts in buf
+	lens          []uint32 // key and value length of pair i
+	withVals      C.int
+	start, nested []uint32
+	phase         []uint8
+	active        []uint32 // pairs whose paths are still cold
+	pgnos         []uint32
+}
+
+// ColdPages starts a probe of keys, which are sorted; vals is nil or holds a value per key.
+func (c *Cursor) ColdPages(keys, vals [][]byte) *ColdPages {
+	p := &ColdPages{c: c, offs: make([]uint64, len(keys)), lens: make([]uint32, 2*len(keys)), start: make([]uint32, len(keys)),
+		nested: make([]uint32, len(keys)), phase: make([]uint8, len(keys)), active: make([]uint32, len(keys)), pgnos: make([]uint32, len(keys))}
+	size := 1 // keeps &buf[0] valid when all keys are empty
 	for i, k := range keys {
 		size += len(k)
 		if vals != nil {
 			size += len(vals[i])
 		}
 	}
-	buf := make([]byte, 0, size+1)
-	lens := make([]uint32, 2*len(keys))
+	p.buf = make([]byte, 0, size)
 	for i, k := range keys {
-		buf = append(buf, k...)
-		lens[2*i] = uint32(len(k))
+		p.offs[i] = uint64(len(p.buf))
+		p.buf = append(p.buf, k...)
+		p.lens[2*i] = uint32(len(k))
 		if vals != nil {
-			buf = append(buf, vals[i]...)
-			lens[2*i+1] = uint32(len(vals[i]))
+			p.buf = append(p.buf, vals[i]...)
+			p.lens[2*i+1] = uint32(len(vals[i]))
 		}
+		p.active[i] = uint32(i)
 	}
-	buf = append(buf, 0) // keeps &buf[0] valid when all keys are empty
-	withVals := C.int(0)
+	p.buf = append(p.buf, 0)
 	if vals != nil {
-		withVals = 1
+		p.withVals = 1
 	}
-	n := len(pgnos)
-	capacity := 3 * len(keys) // at most three paths per pair
-	pgnos, items = slices.Grow(pgnos, capacity), slices.Grow(items, capacity)
-	outPgnos, outItems := pgnos[n:n+capacity], items[n:n+capacity]
-	r := C.mdbxgo_cold_pages(c._c, (*C.char)(unsafe.Pointer(&buf[0])), (*C.uint32_t)(unsafe.Pointer(&lens[0])), C.size_t(len(keys)), withVals,
-		(*C.uint32_t)(unsafe.Pointer(&outPgnos[0])), (*C.uint32_t)(unsafe.Pointer(&outItems[0])), C.size_t(capacity))
+	return p
+}
+
+// Next returns the distinct pages, sorted, at which the paths that are still cold stop; none when all are resident.
+// Page p is at offset p * page size in the database file. The caller reads them before the next call, which then goes
+// on from these pages. The result is valid until the next call; the cursor is left unpositioned.
+func (p *ColdPages) Next() ([]uint32, error) {
+	if len(p.active) == 0 {
+		return nil, nil
+	}
+	r := C.mdbxgo_cold_pages(p.c._c, (*C.char)(unsafe.Pointer(&p.buf[0])), (*C.uint64_t)(unsafe.Pointer(&p.offs[0])),
+		(*C.uint32_t)(unsafe.Pointer(&p.lens[0])), p.withVals, (*C.uint32_t)(unsafe.Pointer(&p.start[0])),
+		(*C.uint32_t)(unsafe.Pointer(&p.nested[0])), (*C.uint8_t)(unsafe.Pointer(&p.phase[0])),
+		(*C.uint32_t)(unsafe.Pointer(&p.active[0])), C.size_t(len(p.active)), (*C.uint32_t)(unsafe.Pointer(&p.pgnos[0])))
 	if r.err != success {
-		return pgnos[:n], items[:n], operrno("mdbxgo_cold_pages", r.err)
+		return nil, operrno("mdbxgo_cold_pages", r.err)
 	}
-	return pgnos[:n+int(r.val)], items[:n+int(r.val)], nil
+	p.active = p.active[:r.val]
+	pgnos := p.pgnos[:r.val]
+	slices.Sort(pgnos)
+	return slices.Compact(pgnos), nil
 }
 
 var cursorPool = sync.Pool{
