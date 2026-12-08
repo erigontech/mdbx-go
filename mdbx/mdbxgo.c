@@ -107,6 +107,51 @@ mdbxgo_val_result mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn
     return r;
 }
 
+typedef struct {
+    MDBX_val *pairs;
+    size_t n, max;
+} mdbxgo_batch;
+
+static int mdbxgo_batch_add(void *context, MDBX_val *key, MDBX_val *val, void *arg) {
+    mdbxgo_batch *b = context;
+    (void)arg;
+    b->pairs[2 * b->n] = *key;
+    b->pairs[2 * b->n + 1] = *val;
+    return ++b->n == b->max ? MDBX_RESULT_TRUE : MDBX_RESULT_FALSE;
+}
+
+mdbxgo_size_result mdbxgo_cursor_get_batch(MDBX_cursor *cur, MDBX_val *pairs, size_t max_pairs,
+                                           MDBX_cursor_op op_first, MDBX_cursor_op op_next) {
+    mdbxgo_size_result r = {0};
+    mdbxgo_batch b = {pairs, 0, max_pairs};
+    MDBX_cursor_op start = op_first;
+    switch (op_first) {
+    case MDBX_FIRST:
+    case MDBX_FIRST_DUP:
+    case MDBX_LAST:
+    case MDBX_LAST_DUP:
+    case MDBX_GET_CURRENT:
+        /* Not via mdbx_cursor_get + GET_CURRENT: after a delete, GET_CURRENT
+         * can return another record than the one FIRST_DUP/LAST_DUP landed on. */
+        break;
+    default: {
+        /* mdbx_cursor_scan can't start with a step op: step, then scan from the current record */
+        MDBX_val key = {0}, val = {0};
+        r.err = mdbx_cursor_get(cur, &key, &val, op_first);
+        if (r.err != MDBX_SUCCESS)
+            return r;
+        start = MDBX_GET_CURRENT;
+    }
+    }
+    r.err = mdbx_cursor_scan(cur, mdbxgo_batch_add, &b, start, op_next, NULL);
+    r.val = b.n;
+    if (r.err == MDBX_RESULT_TRUE)
+        r.err = MDBX_SUCCESS;
+    else if (r.err == MDBX_RESULT_FALSE)
+        r.err = MDBX_NOTFOUND;
+    return r;
+}
+
 /* Compare two items lexically */
 // static int __hot cmp_lexical(const MDBX_val *a, const MDBX_val *b) {
 //   if (a->iov_len == b->iov_len)

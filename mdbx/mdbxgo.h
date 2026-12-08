@@ -80,6 +80,19 @@ mdbxgo_val_result        mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_o
 mdbxgo_val_result        mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
 mdbxgo_val_result        mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata, size_t kn, size_t vn, MDBX_put_flags_t flags);
 
+/* Not libmdbx's mdbx_cursor_get_batch: that one is FIRST/NEXT only on
+ * non-dupsort tables and counts its limit in MDBX_val items, not pairs.
+ *
+ * mdbxgo_cursor_get_batch fills pairs[0..2*max_pairs) with (key, value)
+ * pairs by mdbx_cursor_scan: the first record by op_first, the rest by
+ * op_next. Both get an empty key/value, so the caller must restrict them to
+ * ops that need no input; Cursor.GetBatch does that on the Go side.
+ * r.val is the number of pairs stored, also on error. r.err is
+ * MDBX_SUCCESS when the buffer filled, MDBX_NOTFOUND at the end of the data,
+ * or the error of op_first or of a step.
+ * */
+mdbxgo_size_result       mdbxgo_cursor_get_batch(MDBX_cursor *cur, MDBX_val *pairs, size_t max_pairs, MDBX_cursor_op op_first, MDBX_cursor_op op_next);
+
 typedef struct {
     int err;
     uint64_t pages_allocated;

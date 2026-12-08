@@ -28,6 +28,12 @@ lint-deps:
 clean:
 	cd libmdbx && make clean
 
+# Must match the MDBX_LOCKING of the Go binding: the tools cannot open an
+# environment that uses a different lock type.
+ifeq ($(shell uname -s),Darwin)
+tools: CFLAGS += -DMDBX_LOCKING=2001
+endif
+
 tools: clean
 	cd libmdbx && MDBX_BUILD_TIMESTAMP=unknown CFLAGS="${CFLAGS} -Wno-unknown-warning-option -Wno-enum-int-mismatch -Wno-strict-prototypes -Wno-unused-but-set-variable" make tools
 
