@@ -677,9 +677,11 @@ func TestGetBatchBuffer_Closed(t *testing.T) {
 		n, eof, err = cur.GetBatch(nil, First, Next)
 		assertRejected(t, "GetBatch(nil)", n, eof, err)
 
-		var nilCur *Cursor
-		n, eof, err = nilCur.GetBatch(buf, First, Next)
-		assertRejected(t, "GetBatch on a nil cursor", n, eof, err)
+		live := NewGetBatchBuffer(1)
+		defer live.Close()
+		cur.Close()
+		n, eof, err = cur.GetBatch(live, First, Next)
+		assertRejected(t, "GetBatch on a closed cursor", n, eof, err)
 		return nil
 	})
 	if err != nil {

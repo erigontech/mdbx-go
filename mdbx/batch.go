@@ -15,56 +15,48 @@ import "unsafe"
 type GetBatchBuffer struct {
 	noCopy noCopy
 
-	ptr  *C.MDBX_val
-	size int
-	n    int // pairs filled by the most recent GetBatch
+	pairs []C.MDBX_val // C memory, 2 entries per pair
+	n     int          // pairs filled by the most recent GetBatch
 }
 
 // maxBatchPairs bounds GetBatchBuffer sizes to 1Mi pairs (a 32MiB buffer on
-// 64-bit). It keeps the calloc byte count (2 * numPairs * sizeof(MDBX_val))
+// 64-bit). It keeps the malloc byte count (2 * numPairs * sizeof(MDBX_val))
 // at or below 32MiB even with 32-bit size_t/int, so neither multiplication
 // can overflow on any platform.
 const maxBatchPairs = 1024 * 1024
 
 // NewGetBatchBuffer allocates a buffer holding numPairs key/value pairs
 // (64-512 is a reasonable range). It panics if numPairs is outside
-// [1, maxBatchPairs] or the allocation fails.
+// [1, maxBatchPairs]; out of memory crashes the program, as C.malloc does.
 func NewGetBatchBuffer(numPairs int) *GetBatchBuffer {
 	if numPairs < 1 || numPairs > maxBatchPairs {
 		panic("mdbx: NewGetBatchBuffer: number of pairs out of range")
 	}
-	p := C.calloc(C.size_t(2*numPairs), C.size_t(unsafe.Sizeof(C.MDBX_val{})))
-	if p == nil {
-		panic("mdbx: NewGetBatchBuffer: OOM")
-	}
-	return &GetBatchBuffer{ptr: (*C.MDBX_val)(p), size: numPairs}
+	p := C.malloc(C.size_t(2 * numPairs * int(unsafe.Sizeof(C.MDBX_val{}))))
+	return &GetBatchBuffer{pairs: unsafe.Slice((*C.MDBX_val)(p), 2*numPairs)}
 }
 
 // Close releases the C allocation. No-op if already closed. Later Key/Val
 // calls panic; slices already returned are unaffected, see Key.
 func (b *GetBatchBuffer) Close() {
-	if b.ptr != nil {
-		C.free(unsafe.Pointer(b.ptr))
-		b.ptr = nil
-		b.size = 0
+	if b.pairs != nil {
+		C.free(unsafe.Pointer(unsafe.SliceData(b.pairs)))
+		b.pairs = nil
 		b.n = 0 // there is no last fill to report anymore
 	}
 }
 
 // Cap returns the buffer capacity in key/value pairs.
-func (b *GetBatchBuffer) Cap() int { return b.size }
+func (b *GetBatchBuffer) Cap() int { return len(b.pairs) / 2 }
 
 func (b *GetBatchBuffer) at(pair, slot int) *C.MDBX_val {
-	if b.ptr == nil {
-		panic("mdbx: GetBatchBuffer: use after Close")
-	}
 	// Bound by the last fill count, not the capacity: entries past b.n hold
 	// stale pointers from earlier fills. Entries within it are not checked
 	// against the txn: once that ends they dangle, see Key.
 	if pair < 0 || pair >= b.n {
 		panic("mdbx: GetBatchBuffer: index out of range of the last GetBatch fill")
 	}
-	return (*C.MDBX_val)(unsafe.Add(unsafe.Pointer(b.ptr), uintptr(2*pair+slot)*unsafe.Sizeof(C.MDBX_val{})))
+	return &b.pairs[2*pair+slot]
 }
 
 // Key returns the i-th key of the most recent GetBatch (i < its pair count).
@@ -164,7 +156,7 @@ func (c *Cursor) GetBatch(buf *GetBatchBuffer, opFirst, opNext uint) (n int, eof
 		// previous fill (possibly views of an already-ended transaction).
 		buf.n = 0
 	}
-	if c == nil || c._c == nil || buf == nil || buf.ptr == nil {
+	if buf == nil || buf.pairs == nil {
 		return 0, false, operrno("mdbx_cursor_get", C.MDBX_EINVAL)
 	}
 	if !batchFirstOpOK(opFirst) || !batchNextOpOK(opNext) {
@@ -176,7 +168,7 @@ func (c *Cursor) GetBatch(buf *GetBatchBuffer, opFirst, opNext uint) (n int, eof
 // getBatch is GetBatch without the argument and op checks.
 func (c *Cursor) getBatch(buf *GetBatchBuffer, opFirst, opNext uint) (n int, eof bool, err error) {
 	r := C.mdbxgo_cursor_get_batch(
-		c._c, buf.ptr, C.size_t(buf.size),
+		c._c, unsafe.SliceData(buf.pairs), C.size_t(buf.Cap()),
 		C.MDBX_cursor_op(opFirst), C.MDBX_cursor_op(opNext),
 	)
 	n = int(r.val)
