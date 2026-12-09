@@ -395,28 +395,33 @@ type PruneDupsResult struct {
 	// DeletedDups counts the deleted values of the keys that had more than one
 	// value and lost all of them.
 	DeletedDups uint64
-	// MinNum and MaxNum are the lowest and the highest number of the deleted
-	// values. They are valid when DeletedVals > 0.
-	MinNum, MaxNum uint64
-	Done           bool // the scan reached the end of the table
+	Done        bool // the scan reached the end of the table
 }
 
-// PruneDups deletes values by the number that each value starts with, a
-// big-endian uint64. It scans at most maxKeys keys forward, from the key the
-// cursor rests on, and deletes the values whose number is in [lo, hi). Unless
-// Done is set, the cursor then rests on the next key to scan. A cursor that
-// rests on no key has nothing to scan: Done is set.
+// PruneDups deletes the values v with from <= v < to. It scans at most maxKeys
+// keys forward, from the key the cursor rests on. Unless Done is set, the
+// cursor then rests on the next key to scan. A cursor that rests on no key has
+// nothing to scan: Done is set. A nil to means no upper bound.
 //
-// PruneDups relies on the default value order, which keeps the values of a key
-// ordered by this number. Do not use it on a table with ReverseDup or a custom
-// value comparator.
+// The bounds compare in the default value order of a DupSort table: bytewise,
+// and a value that starts with a bound is at or above it. So the bounds work as
+// prefixes: with 8-byte bounds, a value is in range when its first 8 bytes are.
+// Do not use it on a table with ReverseDup, IntegerDup or a custom value
+// comparator.
 //
-// A value shorter than 8 bytes is an error, and so is a maxKeys of 0.
+// A maxKeys of 0 is an error.
 //
 // The loop runs in C: one cgo call per maxKeys keys, where the same loop built
 // from Get and Del costs several cgo calls per key.
-func (c *Cursor) PruneDups(lo, hi, maxKeys uint64) (PruneDupsResult, error) {
-	r := C.mdbxgo_cursor_prune_dups(c._c, C.uint64_t(lo), C.uint64_t(hi), C.uint64_t(maxKeys))
+func (c *Cursor) PruneDups(from, to []byte, maxKeys uint64) (PruneDupsResult, error) {
+	b := C.mdbxgo_prune_bounds{from_n: C.size_t(len(from)), to_n: C.size_t(len(to)), has_to: C.bool(to != nil)}
+	if len(from) > 0 {
+		b.from = (*C.char)(unsafe.Pointer(&from[0]))
+	}
+	if len(to) > 0 {
+		b.to = (*C.char)(unsafe.Pointer(&to[0]))
+	}
+	r := C.mdbxgo_cursor_prune_dups(c._c, b, C.uint64_t(maxKeys))
 	if err := operrno("mdbxgo_cursor_prune_dups", r.err); err != nil {
 		return PruneDupsResult{}, err
 	}
@@ -424,8 +429,6 @@ func (c *Cursor) PruneDups(lo, hi, maxKeys uint64) (PruneDupsResult, error) {
 		ScannedKeys: uint64(r.scanned_keys),
 		DeletedVals: uint64(r.deleted_vals),
 		DeletedDups: uint64(r.deleted_dups),
-		MinNum:      uint64(r.min_num),
-		MaxNum:      uint64(r.max_num),
 		Done:        bool(r.done),
 	}, nil
 }

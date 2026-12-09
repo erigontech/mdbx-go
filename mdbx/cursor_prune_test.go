@@ -61,9 +61,15 @@ func (tbl *pruneTable) seek(key, val []byte, op uint) []byte {
 	return k
 }
 
+// pruneDups prunes the values whose leading big-endian number is in [lo, hi).
 func (tbl *pruneTable) pruneDups(lo, hi, maxKeys uint64) PruneDupsResult {
 	tbl.t.Helper()
-	r, err := tbl.cur.PruneDups(lo, hi, maxKeys)
+	return tbl.pruneDupsBytes(be64(lo), be64(hi), maxKeys)
+}
+
+func (tbl *pruneTable) pruneDupsBytes(from, to []byte, maxKeys uint64) PruneDupsResult {
+	tbl.t.Helper()
+	r, err := tbl.cur.PruneDups(from, to, maxKeys)
 	if err != nil {
 		tbl.t.Fatal(err)
 	}
@@ -109,9 +115,6 @@ func (tbl *pruneTable) wantValueCounts(want map[uint64]int) {
 
 func wantPruneDups(t *testing.T, got, want PruneDupsResult) {
 	t.Helper()
-	if want.DeletedVals == 0 {
-		got.MinNum, got.MaxNum = 0, 0 // not defined when no value was deleted
-	}
 	if got != want {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
@@ -128,14 +131,14 @@ func TestCursor_PruneDups(t *testing.T) {
 
 		// Keys "a" and "b": all of "a" is in [0,6), "b" keeps its value 9.
 		wantPruneDups(t, tbl.pruneDups(0, 6, 2),
-			PruneDupsResult{ScannedKeys: 2, DeletedVals: 4, DeletedDups: 2, MinNum: 2, MaxNum: 5})
+			PruneDupsResult{ScannedKeys: 2, DeletedVals: 4, DeletedDups: 2})
 		if k := tbl.seek(nil, nil, GetCurrent); string(k) != "c" {
 			t.Errorf("cursor must rest on the next key to scan, got %q", k)
 		}
 
 		// Keys "c" (kept) and "d" (deleted), then the end of the table.
 		wantPruneDups(t, tbl.pruneDups(0, 6, 2),
-			PruneDupsResult{ScannedKeys: 2, DeletedVals: 1, MinNum: 4, MaxNum: 4, Done: true})
+			PruneDupsResult{ScannedKeys: 2, DeletedVals: 1, Done: true})
 		tbl.wantNums(map[string][]uint64{"b": {9}, "c": {9}})
 	})
 }
@@ -148,7 +151,7 @@ func TestCursor_PruneDups_LowerBound(t *testing.T) {
 		tbl.seek(nil, nil, First)
 
 		wantPruneDups(t, tbl.pruneDups(2, 5, 100),
-			PruneDupsResult{ScannedKeys: 1, DeletedVals: 1, MinNum: 4, MaxNum: 4, Done: true})
+			PruneDupsResult{ScannedKeys: 1, DeletedVals: 1, Done: true})
 		tbl.wantNums(map[string][]uint64{"k": {1, 7}})
 	})
 }
@@ -161,7 +164,7 @@ func TestCursor_PruneDups_StartsOnAnyValueOfTheKey(t *testing.T) {
 		tbl.seek([]byte("k"), be64(4), GetBoth)
 
 		wantPruneDups(t, tbl.pruneDups(2, 8, 1),
-			PruneDupsResult{ScannedKeys: 1, DeletedVals: 2, MinNum: 4, MaxNum: 7, Done: true})
+			PruneDupsResult{ScannedKeys: 1, DeletedVals: 2, Done: true})
 		tbl.wantNums(map[string][]uint64{"k": {1}})
 	})
 }
@@ -181,7 +184,7 @@ func TestCursor_PruneDups_ManyValuesPerKey(t *testing.T) {
 				tbl.seek(nil, nil, First)
 
 				wantPruneDups(t, tbl.pruneDups(r.lo, r.hi, 100),
-					PruneDupsResult{ScannedKeys: 2, DeletedVals: 20, MinNum: r.lo, MaxNum: r.hi - 1, Done: true})
+					PruneDupsResult{ScannedKeys: 2, DeletedVals: 20, Done: true})
 				tbl.wantValueCounts(map[uint64]int{1: 40, 2: 40})
 			})
 		})
@@ -204,14 +207,43 @@ func TestCursor_PruneDups_NothingToScan(t *testing.T) {
 	})
 }
 
-func TestCursor_PruneDups_ShortValue(t *testing.T) {
+// The bounds work as prefixes: a value that starts with from is in range, one
+// that starts with to is not.
+func TestCursor_PruneDups_PrefixBounds(t *testing.T) {
 	withPruneTable(t, DupSort, func(tbl *pruneTable) {
-		tbl.put([]byte("k"), []byte("short"))
+		for _, v := range []string{"a", "ab", "abz", "b", "bz", "c", "ca"} {
+			tbl.put([]byte("k"), []byte(v))
+		}
 		tbl.seek(nil, nil, First)
 
-		if _, err := tbl.cur.PruneDups(0, 10, 100); err == nil {
-			t.Error("a value shorter than the number must be an error")
+		wantPruneDups(t, tbl.pruneDupsBytes([]byte("ab"), []byte("c"), 100),
+			PruneDupsResult{ScannedKeys: 1, DeletedVals: 4, Done: true})
+		var left []string
+		tbl.forEachRow(func(_, v []byte) { left = append(left, string(v)) })
+		if want := []string{"a", "c", "ca"}; !reflect.DeepEqual(left, want) {
+			t.Errorf("left in table: %q, want %q", left, want)
 		}
+	})
+}
+
+func TestCursor_PruneDups_NoBounds(t *testing.T) {
+	withPruneTable(t, DupSort, func(tbl *pruneTable) {
+		for _, num := range []uint64{1, 4, 7} {
+			tbl.put([]byte("k"), be64(num))
+		}
+		tbl.put([]byte("m"), be64(2))
+		tbl.seek(nil, nil, First)
+
+		// A nil to has no upper bound.
+		wantPruneDups(t, tbl.pruneDupsBytes(be64(4), nil, 100),
+			PruneDupsResult{ScannedKeys: 2, DeletedVals: 2, Done: true})
+		tbl.wantNums(map[string][]uint64{"k": {1}, "m": {2}})
+
+		// A nil from has no lower bound.
+		tbl.seek(nil, nil, First)
+		wantPruneDups(t, tbl.pruneDupsBytes(nil, be64(2), 100),
+			PruneDupsResult{ScannedKeys: 2, DeletedVals: 1, Done: true})
+		tbl.wantNums(map[string][]uint64{"m": {2}})
 	})
 }
 
@@ -221,7 +253,7 @@ func TestCursor_PruneDups_ZeroMaxKeys(t *testing.T) {
 		tbl.put(be64(1), be64(1))
 		tbl.seek(nil, nil, First)
 
-		if _, err := tbl.cur.PruneDups(0, 10, 0); err == nil {
+		if _, err := tbl.cur.PruneDups(nil, be64(10), 0); err == nil {
 			t.Error("maxKeys 0 must be an error")
 		}
 		tbl.wantValueCounts(map[uint64]int{1: 1})
@@ -237,7 +269,7 @@ func TestCursor_PruneDups_TableWithoutDupSort(t *testing.T) {
 		tbl.seek(nil, nil, First)
 
 		wantPruneDups(t, tbl.pruneDups(2, 4, 100),
-			PruneDupsResult{ScannedKeys: 6, DeletedVals: 2, MinNum: 2, MaxNum: 3, Done: true})
+			PruneDupsResult{ScannedKeys: 6, DeletedVals: 2, Done: true})
 		tbl.wantValueCounts(map[uint64]int{1: 1, 4: 1, 5: 1, 6: 1})
 	})
 }
@@ -347,7 +379,7 @@ func BenchmarkCursor_PruneDups(b *testing.B) {
 				return 0, err
 			}
 			for {
-				r, err := cur.PruneDups(0, hi, 4096)
+				r, err := cur.PruneDups(nil, be64(hi), 4096)
 				if err != nil {
 					return 0, err
 				}
