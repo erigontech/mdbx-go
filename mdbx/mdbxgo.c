@@ -148,19 +148,6 @@ static inline bool mdbxgo_be64(const MDBX_val *v, uint64_t *out) {
     return true;
 }
 
-/* The numbers to delete, and how a value stores its number. */
-typedef struct {
-    uint64_t lo, hi;      /* delete the numbers in [lo, hi) */
-    uint64_t invert_mask; /* UINT64_MAX when the number is stored bit-inverted, otherwise 0 */
-} mdbxgo_num_range;
-
-static inline bool mdbxgo_num_of(const MDBX_val *val, const mdbxgo_num_range *range, uint64_t *num) {
-    if (!mdbxgo_be64(val, num))
-        return false;
-    *num ^= range->invert_mask;
-    return true;
-}
-
 static inline void mdbxgo_count_deleted(mdbxgo_prune_result *r, uint64_t vals, uint64_t min_num, uint64_t max_num) {
     r->deleted_vals += vals;
     if (min_num < r->min_num) r->min_num = min_num;
@@ -181,18 +168,18 @@ static int mdbxgo_prune_whole_key(MDBX_cursor *cur, uint64_t min_num, uint64_t m
     return MDBX_SUCCESS;
 }
 
-/* Deletes the values of the current key whose number is in the range. The
- * values are ordered by number, so the first one past the range ends the walk. */
-static int mdbxgo_prune_values_in_range(MDBX_cursor *cur, const mdbxgo_num_range *range, bool ascending, mdbxgo_prune_result *r) {
+/* Deletes the values of the current key whose number is in [lo, hi). The values
+ * are ordered by number, so the first one at or above hi ends the walk. */
+static int mdbxgo_prune_values_in_range(MDBX_cursor *cur, uint64_t lo, uint64_t hi, mdbxgo_prune_result *r) {
     MDBX_val key = {0}, val = {0};
     int rc = mdbx_cursor_get(cur, &key, &val, MDBX_FIRST_DUP);
     for (; rc == MDBX_SUCCESS; rc = mdbx_cursor_get(cur, &key, &val, MDBX_NEXT_DUP)) {
         uint64_t num = 0;
-        if (!mdbxgo_num_of(&val, range, &num))
+        if (!mdbxgo_be64(&val, &num))
             return MDBX_EINVAL;
-        if (ascending ? num >= range->hi : num < range->lo)
+        if (num >= hi)
             return MDBX_SUCCESS;
-        if (num < range->lo || num >= range->hi)
+        if (num < lo)
             continue;
         rc = mdbx_cursor_del(cur, MDBX_CURRENT);
         if (rc != MDBX_SUCCESS)
@@ -203,83 +190,46 @@ static int mdbxgo_prune_values_in_range(MDBX_cursor *cur, const mdbxgo_num_range
 }
 
 /* Prunes the key the cursor rests on. first_val is the first value of that key. */
-static int mdbxgo_prune_key(MDBX_cursor *cur, const MDBX_val *first_val, const mdbxgo_num_range *range, mdbxgo_prune_result *r) {
-    uint64_t first = 0, last = 0;
-    if (!mdbxgo_num_of(first_val, range, &first))
+static int mdbxgo_prune_key(MDBX_cursor *cur, const MDBX_val *first_val, uint64_t lo, uint64_t hi, mdbxgo_prune_result *r) {
+    /* The values are ordered by number, so the first and the last value hold
+     * the lowest and the highest number of the key. */
+    uint64_t min_num = 0, max_num = 0;
+    if (!mdbxgo_be64(first_val, &min_num))
         return MDBX_EINVAL;
     MDBX_val key = {0}, last_val = {0};
     int rc = mdbx_cursor_get(cur, &key, &last_val, MDBX_LAST_DUP);
     if (rc != MDBX_SUCCESS)
         return rc;
-    if (!mdbxgo_num_of(&last_val, range, &last))
+    if (!mdbxgo_be64(&last_val, &max_num))
         return MDBX_EINVAL;
 
-    /* The values are ordered by number, upward or downward, so the first and
-     * the last value hold the lowest and the highest number of the key. */
-    const bool ascending = first <= last;
-    const uint64_t min_num = ascending ? first : last;
-    const uint64_t max_num = ascending ? last : first;
-
-    if (max_num < range->lo || min_num >= range->hi)
+    if (max_num < lo || min_num >= hi)
         return MDBX_SUCCESS;
-    if (min_num >= range->lo && max_num < range->hi)
+    if (min_num >= lo && max_num < hi)
         return mdbxgo_prune_whole_key(cur, min_num, max_num, r);
-    return mdbxgo_prune_values_in_range(cur, range, ascending, r);
+    return mdbxgo_prune_values_in_range(cur, lo, hi, r);
 }
 
-mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys) {
+mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, uint64_t lo, uint64_t hi, uint64_t max_keys) {
     mdbxgo_prune_result r = {0};
     r.min_num = UINT64_MAX;
     if (max_keys == 0) {
         r.err = MDBX_EINVAL;
         return r;
     }
-    const mdbxgo_num_range range = {.lo = lo, .hi = hi, .invert_mask = invert ? UINT64_MAX : 0};
     MDBX_val key = {0}, val = {0};
 
     /* MDBX_FIRST_DUP: the caller may have left the cursor on any value of the key. */
     int rc = mdbx_cursor_get(cur, &key, &val, MDBX_FIRST_DUP);
     for (; rc == MDBX_SUCCESS && r.scanned_keys < max_keys; rc = mdbx_cursor_get(cur, &key, &val, MDBX_NEXT_NODUP)) {
         r.scanned_keys++;
-        r.err = mdbxgo_prune_key(cur, &val, &range, &r);
+        r.err = mdbxgo_prune_key(cur, &val, lo, hi, &r);
         if (r.err != MDBX_SUCCESS)
             return r;
     }
     r.done = rc == MDBX_NOTFOUND || rc == MDBX_ENODATA;
     if (!r.done)
         r.err = rc; /* MDBX_SUCCESS when max_keys ended the scan */
-    return r;
-}
-
-mdbxgo_prune_keys_result mdbxgo_cursor_prune_keys(MDBX_cursor *cur, uint64_t hi, uint64_t max_keys) {
-    mdbxgo_prune_keys_result r = {0};
-    if (max_keys == 0) {
-        r.err = MDBX_EINVAL;
-        return r;
-    }
-    MDBX_val key = {0}, val = {0};
-
-    int rc = mdbx_cursor_get(cur, &key, &val, MDBX_GET_CURRENT);
-    for (; rc == MDBX_SUCCESS; rc = mdbx_cursor_get(cur, &key, &val, MDBX_NEXT_NODUP)) {
-        uint64_t num = 0;
-        if (!mdbxgo_be64(&key, &num)) {
-            r.err = MDBX_EINVAL;
-            return r;
-        }
-        if (num >= hi) {
-            r.done = true;
-            return r;
-        }
-        if (r.deleted_keys == max_keys)
-            return r;
-        r.err = mdbx_cursor_del(cur, MDBX_ALLDUPS);
-        if (r.err != MDBX_SUCCESS)
-            return r;
-        r.deleted_keys++;
-    }
-    r.done = rc == MDBX_NOTFOUND || rc == MDBX_ENODATA;
-    if (!r.done)
-        r.err = rc;
     return r;
 }
 

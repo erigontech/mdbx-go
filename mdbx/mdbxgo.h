@@ -75,8 +75,7 @@ mdbxgo_commit_result     mdbxgo_txn_commit_ex(MDBX_txn *txn);
 mdbxgo_commit_result     mdbxgo_txn_checkpoint(MDBX_txn *txn, MDBX_txn_flags_t weakening);
 mdbxgo_commit_result     mdbxgo_txn_commit_embark_read(MDBX_txn **ptxn);
 
-/* The scan-and-delete loops of Cursor.PruneDups and Cursor.PruneKeysBelow.
- * cursor.go documents what they do. */
+/* The scan-and-delete loop of Cursor.PruneDups. cursor.go documents what it does. */
 typedef struct {
     int err;
     bool done;
@@ -85,10 +84,7 @@ typedef struct {
     uint64_t deleted_dups;
     uint64_t min_num, max_num;
 } mdbxgo_prune_result;
-mdbxgo_prune_result      mdbxgo_cursor_prune_dups(MDBX_cursor *cur, bool invert, uint64_t lo, uint64_t hi, uint64_t max_keys);
-
-typedef struct { int err; bool done; uint64_t deleted_keys; } mdbxgo_prune_keys_result;
-mdbxgo_prune_keys_result mdbxgo_cursor_prune_keys(MDBX_cursor *cur, uint64_t hi, uint64_t max_keys);
+mdbxgo_prune_result      mdbxgo_cursor_prune_dups(MDBX_cursor *cur, uint64_t lo, uint64_t hi, uint64_t max_keys);
 
 typedef struct { int err; char *kbase; size_t klen; char *vbase; size_t vlen; } mdbxgo_val_result;
 mdbxgo_val_result        mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op);
