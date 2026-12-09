@@ -89,6 +89,47 @@ int mdbxgo_cursor_putmulti(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata
     return mdbx_cursor_put(cur, &key, &val[0], flags);
 }
 
+mdbxgo_size_result mdbxgo_cursor_put_batch(MDBX_cursor *cur, char *data, size_t *lens, size_t n, MDBX_put_flags_t flags) {
+    mdbxgo_size_result r = {0};
+    MDBX_val key, val;
+    for (; r.val < n; r.val++) {
+        MDBXGO_SET_VAL(&key, lens[2 * r.val], data);
+        data += key.iov_len;
+        MDBXGO_SET_VAL(&val, lens[2 * r.val + 1], data);
+        data += val.iov_len;
+        r.err = mdbx_cursor_put(cur, &key, &val, flags);
+        if (r.err != MDBX_SUCCESS)
+            break;
+    }
+    return r;
+}
+
+mdbxgo_size_result mdbxgo_cursor_upsert_dup_batch(MDBX_cursor *cur, char *data, size_t *lens, size_t n, size_t prefix_len) {
+    mdbxgo_size_result r = {0};
+    MDBX_val key, val;
+    for (; r.val < n; r.val++) {
+        MDBXGO_SET_VAL(&key, lens[2 * r.val], data);
+        data += key.iov_len;
+        MDBXGO_SET_VAL(&val, lens[2 * r.val + 1], data);
+        data += val.iov_len;
+        if (prefix_len == 0 || val.iov_len < prefix_len) {
+            r.err = MDBX_EINVAL;
+            break;
+        }
+        /* The first value at or above the prefix is the one to replace, when it starts with the prefix. */
+        MDBX_val seek_key = key, found = {val.iov_base, prefix_len};
+        r.err = mdbx_cursor_get(cur, &seek_key, &found, MDBX_GET_BOTH_RANGE);
+        if (r.err != MDBX_SUCCESS && r.err != MDBX_NOTFOUND)
+            break;
+        bool replace = r.err == MDBX_SUCCESS && found.iov_len >= prefix_len &&
+                       memcmp(found.iov_base, val.iov_base, prefix_len) == 0;
+        r.err = mdbx_cursor_put(cur, &key, &val, replace ? MDBX_CURRENT : MDBX_UPSERT);
+        if (r.err != MDBX_SUCCESS)
+            break;
+    }
+    return r;
+}
+
 mdbxgo_val_result mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op) {
     mdbxgo_val_result r = {0};
     MDBX_val key = {0}, val = {0};
