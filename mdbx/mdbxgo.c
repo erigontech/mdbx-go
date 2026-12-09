@@ -210,6 +210,15 @@ mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, mdbxgo_prune_boun
         r.err = MDBX_EINVAL;
         return r;
     }
+    /* The bounds compare bytewise, so the table must sort its values the same way. */
+    unsigned flags = 0, state = 0;
+    r.err = mdbx_dbi_flags_ex(mdbx_cursor_txn(cur), mdbx_cursor_dbi(cur), &flags, &state);
+    if (r.err != MDBX_SUCCESS)
+        return r;
+    if (flags & (MDBX_REVERSEDUP | MDBX_INTEGERDUP)) {
+        r.err = MDBX_INCOMPATIBLE;
+        return r;
+    }
     MDBX_val key = {0}, val = {0};
 
     /* MDBX_FIRST_DUP: the caller may have left the cursor on any value of the key. */

@@ -405,9 +405,12 @@ type PruneDupsResult struct {
 //
 // The bounds compare in the default value order of a DupSort table: bytewise,
 // and a value that starts with a bound is at or above it. So the bounds work as
-// prefixes: with 8-byte bounds, a value is in range when its first 8 bytes are.
-// Do not use it on a table with ReverseDup, IntegerDup or a custom value
-// comparator.
+// prefixes. For example, with 8-byte bounds a value is in range when its first
+// 8 bytes are.
+//
+// A table that sorts its values in another way cannot use it. PruneDups returns
+// Incompatible for a table with ReverseDup or MDBX_INTEGERDUP. It cannot detect
+// a custom value comparator: do not use it on such a table.
 //
 // A maxKeys of 0 is an error.
 //

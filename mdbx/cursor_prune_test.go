@@ -247,6 +247,19 @@ func TestCursor_PruneDups_NoBounds(t *testing.T) {
 	})
 }
 
+// The bounds compare bytewise, so a table that sorts its values in another way is refused.
+func TestCursor_PruneDups_OtherValueOrder(t *testing.T) {
+	withPruneTable(t, DupSort|ReverseDup, func(tbl *pruneTable) {
+		tbl.put(be64(1), be64(1))
+		tbl.seek(nil, nil, First)
+
+		if _, err := tbl.cur.PruneDups(nil, nil, 100); !IsErrno(err, Incompatible) {
+			t.Errorf("want Incompatible, got %v", err)
+		}
+		tbl.wantValueCounts(map[uint64]int{1: 1})
+	})
+}
+
 // A call that scans no key makes no progress, so a caller loop would never end.
 func TestCursor_PruneDups_ZeroMaxKeys(t *testing.T) {
 	withPruneTable(t, DupSort, func(tbl *pruneTable) {
