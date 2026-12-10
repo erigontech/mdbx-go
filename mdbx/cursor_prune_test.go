@@ -287,6 +287,46 @@ func TestCursor_PruneDups_TableWithoutDupSort(t *testing.T) {
 	})
 }
 
+// A caller must see the work done before an error: its deletions stay in the txn.
+func TestCursor_PruneDups_ErrorKeepsCounters(t *testing.T) {
+	env, _ := setup(t)
+	var db DBI
+	err := env.Update(func(txn *Txn) (err error) {
+		db, err = txn.OpenDBISimple("prune", Create|DupSort)
+		if err != nil {
+			return err
+		}
+		if err = txn.Put(db, be64(1), be64(20), 0); err != nil {
+			return err
+		}
+		return txn.Put(db, be64(2), be64(5), 0)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = env.View(func(txn *Txn) error {
+		cur, err := txn.OpenCursor(db)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+		if _, _, err = cur.Get(nil, nil, First); err != nil {
+			return err
+		}
+
+		r, err := cur.PruneDups(nil, be64(10), 100)
+		if err == nil {
+			t.Fatal("a delete in a read-only txn must fail")
+		}
+		wantPruneDups(t, r, PruneDupsResult{ScannedKeys: 2})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // pruneBenchGoLoop is the loop that PruneDups replaces, built from Get and Del.
 func pruneBenchGoLoop(cur *Cursor, hi uint64) (deleted uint64, err error) {
 	for _, v, err := cur.Get(nil, nil, First); ; _, v, err = cur.Get(nil, nil, NextNoDup) {

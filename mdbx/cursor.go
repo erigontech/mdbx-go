@@ -412,7 +412,8 @@ type PruneDupsResult struct {
 // Incompatible for a table with ReverseDup or MDBX_INTEGERDUP. It cannot detect
 // a custom value comparator: do not use it on such a table.
 //
-// A maxKeys of 0 is an error.
+// A maxKeys of 0 is an error. With an error, the result still counts the work
+// done before it, and that work stays in the transaction.
 //
 // The loop runs in C: one cgo call per maxKeys keys, where the same loop built
 // from Get and Del costs several cgo calls per key.
@@ -425,15 +426,12 @@ func (c *Cursor) PruneDups(from, to []byte, maxKeys uint64) (PruneDupsResult, er
 		b.to = (*C.char)(unsafe.Pointer(&to[0]))
 	}
 	r := C.mdbxgo_cursor_prune_dups(c._c, b, C.uint64_t(maxKeys))
-	if err := operrno("mdbxgo_cursor_prune_dups", r.err); err != nil {
-		return PruneDupsResult{}, err
-	}
 	return PruneDupsResult{
 		ScannedKeys: uint64(r.scanned_keys),
 		DeletedVals: uint64(r.deleted_vals),
 		DeletedDups: uint64(r.deleted_dups),
 		Done:        bool(r.done),
-	}, nil
+	}, operrno("mdbxgo_cursor_prune_dups", r.err)
 }
 
 // cptr returns c's underlying C cursor, or NULL when c is nil. The range/
