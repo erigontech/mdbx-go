@@ -119,10 +119,11 @@ func (c *Cursor) Open(txn *Txn, db DBI) error {
 	if c._c != nil {
 		return errors.New("mdbx.Cursor.Open: cursor is already open")
 	}
-	ret := C.mdbx_cursor_open(txn._txn, C.MDBX_dbi(db), &c._c)
-	if ret != success {
-		return operrno("mdbx_cursor_open", ret)
+	r := C.mdbxgo_cursor_open(txn.handle(), C.MDBX_dbi(db))
+	if r.err != success {
+		return operrno("mdbx_cursor_open", r.err)
 	}
+	c._c = r.cur
 	c.txn = txn
 	return nil
 }
@@ -188,7 +189,7 @@ func (c *Cursor) Close() {
 		return
 	}
 	if c._c != nil {
-		C.mdbx_cursor_close(c._c)
+		C.mdbxgo_cursor_close(c.handle())
 		c.txn = nil
 		c._c = nil
 	}

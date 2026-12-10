@@ -224,3 +224,33 @@ func BenchmarkCursorPut(b *testing.B) {
 		b.Fatal(err)
 	}
 }
+
+func BenchmarkTxnDel(b *testing.B) {
+	env, _ := setup(b)
+	keys := make([][]byte, b.N)
+	for i := range keys {
+		keys[i] = u64(uint64(i))
+	}
+	if err := env.Update(func(txn *Txn) error {
+		db, err := txn.OpenDBISimple("del", Create)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if err := txn.Put(db, k, k, Append); err != nil {
+				return err
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for _, k := range keys {
+			if err := txn.Del(db, k, nil); err != nil {
+				return err
+			}
+		}
+		b.StopTimer()
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+}
