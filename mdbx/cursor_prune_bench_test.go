@@ -103,17 +103,6 @@ func BenchmarkCursorPrune(b *testing.B) {
 			}
 		})
 	})
-	b.Run("SetRangeStackKey", func(b *testing.B) {
-		benchPruneRead(b, keys, func(b *testing.B, c *Cursor) {
-			for i := range b.N {
-				var k [8]byte
-				binary.BigEndian.PutUint64(k[:], uint64(i%keys))
-				if _, _, err := c.Get(k[:], nil, SetRange); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	})
 	b.Run("GetBothRange", func(b *testing.B) {
 		benchPruneRead(b, keys, func(b *testing.B, c *Cursor) {
 			for i := range b.N {

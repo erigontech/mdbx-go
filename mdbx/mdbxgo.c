@@ -89,22 +89,26 @@ int mdbxgo_cursor_putmulti(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata
     return mdbx_cursor_put(cur, &key, &val[0], flags);
 }
 
-mdbxgo_val_result mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op) {
+mdbxgo_val_result mdbxgo_cursor_get_empty(uintptr_t cur, MDBX_cursor_op op) {
     mdbxgo_val_result r = {0};
     MDBX_val key = {0}, val = {0};
-    r.err = mdbx_cursor_get(cur, &key, &val, op);
+    r.err = mdbx_cursor_get((MDBX_cursor *)cur, &key, &val, op);
     MDBXGO_SET_VAL_RESULT(r, key, val);
     return r;
 }
 
-mdbxgo_val_result mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op) {
+mdbxgo_val_result mdbxgo_cursor_get_val(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op) {
     mdbxgo_val_result r = {0};
     MDBX_val key = {0}, val = {0};
     MDBXGO_SET_VAL(&key, kn, kdata);
     MDBXGO_SET_VAL(&val, vn, vdata);
-    r.err = mdbx_cursor_get(cur, &key, &val, op);
+    r.err = mdbx_cursor_get((MDBX_cursor *)cur, &key, &val, op);
     MDBXGO_SET_VAL_RESULT(r, key, val);
     return r;
+}
+
+int mdbxgo_cursor_del(uintptr_t cur, MDBX_put_flags_t flags) {
+    return mdbx_cursor_del((MDBX_cursor *)cur, flags);
 }
 
 /* Compare two items lexically */
@@ -132,9 +136,9 @@ mdbxgo_val_result mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata, size_
     return r;
 }
 
-mdbxgo_size_result mdbxgo_cursor_count(MDBX_cursor *cur) {
+mdbxgo_size_result mdbxgo_cursor_count(uintptr_t cur) {
     mdbxgo_size_result r = {0};
-    r.err = mdbx_cursor_count(cur, &r.val);
+    r.err = mdbx_cursor_count((MDBX_cursor *)cur, &r.val);
     return r;
 }
 

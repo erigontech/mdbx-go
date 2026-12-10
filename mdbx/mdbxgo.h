@@ -52,7 +52,7 @@ typedef struct { int err; int       val; } mdbxgo_int_result;
 typedef struct { int err; ptrdiff_t val; } mdbxgo_ptrdiff_result;
 typedef struct { int err; intptr_t pageSize, totalPages, availPages; } mdbxgo_sysraminfo_result;
 
-mdbxgo_size_result       mdbxgo_cursor_count(MDBX_cursor *cur);
+mdbxgo_size_result       mdbxgo_cursor_count(uintptr_t cur);
 mdbxgo_u64_result        mdbxgo_cursor_bunch_delete(MDBX_cursor *cur, MDBX_bunch_action_t mode);
 mdbxgo_u64_result        mdbxgo_cursor_delete_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including);
 mdbxgo_ptrdiff_result    mdbxgo_estimate_distance(const MDBX_cursor *first, const MDBX_cursor *last);
@@ -76,8 +76,9 @@ mdbxgo_commit_result     mdbxgo_txn_checkpoint(MDBX_txn *txn, MDBX_txn_flags_t w
 mdbxgo_commit_result     mdbxgo_txn_commit_embark_read(MDBX_txn **ptxn);
 
 typedef struct { int err; char *kbase; size_t klen; char *vbase; size_t vlen; } mdbxgo_val_result;
-mdbxgo_val_result        mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op);
-mdbxgo_val_result        mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
+mdbxgo_val_result        mdbxgo_cursor_get_empty(uintptr_t cur, MDBX_cursor_op op);
+int                      mdbxgo_cursor_del(uintptr_t cur, MDBX_put_flags_t flags);
+mdbxgo_val_result        mdbxgo_cursor_get_val(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
 mdbxgo_val_result        mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata, size_t kn, size_t vn, MDBX_put_flags_t flags);
 
 typedef struct {

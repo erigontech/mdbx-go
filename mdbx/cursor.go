@@ -258,12 +258,16 @@ func (c *Cursor) Get(setkey, setval []byte, op uint) (key, val []byte, err error
 	return key, val, nil
 }
 
+// handle passes the C cursor as an integer: cgo adds a run-time check call for each pointer
+// argument, which always passes for a C pointer and keeps the small wrappers from inlining.
+func (c *Cursor) handle() C.uintptr_t { return C.uintptr_t(uintptr(unsafe.Pointer(c._c))) }
+
 // getValEmpty retrieves items from the database without using given key or value
 // data for reference (Next, First, Last, etc).
 //
 // See mdb_cursor_get.
 func (c *Cursor) getValEmpty(op uint) C.mdbxgo_val_result {
-	return C.mdbxgo_cursor_get_empty(c._c, C.MDBX_cursor_op(op))
+	return C.mdbxgo_cursor_get_empty(c.handle(), C.MDBX_cursor_op(op))
 }
 
 // getVal retrieves items from the database using key and value data for
@@ -279,7 +283,7 @@ func (c *Cursor) getVal(setkey, setval []byte, op uint) C.mdbxgo_val_result {
 		v = (*C.char)(unsafe.Pointer(&setval[0]))
 	}
 	return C.mdbxgo_cursor_get_val(
-		c._c,
+		c.handle(),
 		k, C.size_t(len(setkey)),
 		v, C.size_t(len(setval)),
 		C.MDBX_cursor_op(op),
@@ -372,7 +376,7 @@ func (c *Cursor) PutCurrent(key, val []byte) error {
 //
 // See mdb_cursor_del.
 func (c *Cursor) Del(flags uint) error {
-	ret := C.mdbx_cursor_del(c._c, C.MDBX_put_flags_t(flags))
+	ret := C.mdbxgo_cursor_del(c.handle(), C.MDBX_put_flags_t(flags))
 	return operrno("mdbx_cursor_del", ret)
 }
 
@@ -550,7 +554,7 @@ func DistributeCursors(first, last *Cursor, cursors []*Cursor, deepness uint) (a
 //
 // See mdb_cursor_count.
 func (c *Cursor) Count() (uint64, error) {
-	r := C.mdbxgo_cursor_count(c._c)
+	r := C.mdbxgo_cursor_count(c.handle())
 	if r.err != success {
 		return 0, operrno("mdbx_cursor_count", r.err)
 	}
