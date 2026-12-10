@@ -34,42 +34,12 @@ func fillPruneDBI(txn *Txn, keys, dups uint64) (DBI, error) {
 	return db, nil
 }
 
-func benchPruneRead(b *testing.B, keys uint64, fn func(c *Cursor)) {
+// benchPrune fills the table and runs fn on a cursor at First: in the filling write txn when write, else in a read txn.
+func benchPrune(b *testing.B, write bool, keys, dups uint64, fn func(c *Cursor)) {
 	b.Helper()
 	env, _ := setup(b)
 	var db DBI
-	if err := env.Update(func(txn *Txn) (err error) {
-		db, err = fillPruneDBI(txn, keys, pruneBenchDups)
-		return err
-	}); err != nil {
-		b.Fatal(err)
-	}
-	if err := env.View(func(txn *Txn) error {
-		c, err := txn.OpenCursor(db)
-		if err != nil {
-			return err
-		}
-		defer c.Close()
-		if _, _, err := c.Get(nil, nil, First); err != nil {
-			return err
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		fn(c)
-		return nil
-	}); err != nil {
-		b.Fatal(err)
-	}
-}
-
-func benchPruneWrite(b *testing.B, keys, dups uint64, fn func(c *Cursor)) {
-	b.Helper()
-	env, _ := setup(b)
-	if err := env.Update(func(txn *Txn) error {
-		db, err := fillPruneDBI(txn, keys, dups)
-		if err != nil {
-			return err
-		}
+	run := func(txn *Txn) error {
 		c, err := txn.OpenCursor(db)
 		if err != nil {
 			return err
@@ -83,8 +53,19 @@ func benchPruneWrite(b *testing.B, keys, dups uint64, fn func(c *Cursor)) {
 		fn(c)
 		b.StopTimer()
 		return nil
+	}
+	if err := env.Update(func(txn *Txn) (err error) {
+		if db, err = fillPruneDBI(txn, keys, dups); err != nil || !write {
+			return err
+		}
+		return run(txn)
 	}); err != nil {
 		b.Fatal(err)
+	}
+	if !write {
+		if err := env.View(run); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -97,7 +78,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 	mid := u64(pruneBenchDups / 2)
 
 	b.Run("SetRange", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for i := range b.N {
 				if _, _, err := c.Get(keyBufs[i%keys], nil, SetRange); err != nil {
 					b.Fatal(err)
@@ -106,7 +87,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("GetBothRange", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for i := range b.N {
 				if _, _, err := c.Get(keyBufs[i%keys], mid, GetBothRange); err != nil {
 					b.Fatal(err)
@@ -115,7 +96,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("GetBoth", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for i := range b.N {
 				if _, _, err := c.Get(keyBufs[i%keys], mid, GetBoth); err != nil {
 					b.Fatal(err)
@@ -124,7 +105,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("NextNoDup", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for range b.N {
 				if _, _, err := c.Get(nil, nil, NextNoDup); err != nil {
 					if !IsNotFound(err) {
@@ -138,7 +119,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("NextDup", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for range b.N {
 				if _, _, err := c.Get(nil, nil, NextDup); err != nil {
 					if !IsNotFound(err) {
@@ -152,7 +133,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("FirstDup", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for range b.N {
 				if _, _, err := c.Get(nil, nil, FirstDup); err != nil {
 					b.Fatal(err)
@@ -161,7 +142,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("LastDup", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for range b.N {
 				if _, _, err := c.Get(nil, nil, LastDup); err != nil {
 					b.Fatal(err)
@@ -170,7 +151,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("Count", func(b *testing.B) {
-		benchPruneRead(b, keys, func(c *Cursor) {
+		benchPrune(b, false, keys, pruneBenchDups, func(c *Cursor) {
 			for range b.N {
 				if _, err := c.Count(); err != nil {
 					b.Fatal(err)
@@ -179,7 +160,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("DelCurrent", func(b *testing.B) {
-		benchPruneWrite(b, 1, uint64(b.N), func(c *Cursor) {
+		benchPrune(b, true, 1, uint64(b.N), func(c *Cursor) {
 			for range b.N {
 				if err := c.Del(Current); err != nil {
 					b.Fatal(err)
@@ -188,7 +169,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 	b.Run("DelAllDups", func(b *testing.B) {
-		benchPruneWrite(b, uint64(b.N), 4, func(c *Cursor) {
+		benchPrune(b, true, uint64(b.N), 4, func(c *Cursor) {
 			for range b.N {
 				if err := c.Del(AllDups); err != nil {
 					b.Fatal(err)
@@ -201,7 +182,7 @@ func BenchmarkCursorPrune(b *testing.B) {
 		for i := range vals {
 			vals[i] = u64(uint64(i))
 		}
-		benchPruneWrite(b, 1, uint64(b.N), func(c *Cursor) {
+		benchPrune(b, true, 1, uint64(b.N), func(c *Cursor) {
 			for i := range b.N {
 				if _, _, err := c.Get(keyBufs[0], vals[i], GetBoth); err != nil {
 					b.Fatal(err)
