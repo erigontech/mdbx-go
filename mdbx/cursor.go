@@ -187,7 +187,8 @@ func (c *Cursor) Close() {
 		return
 	}
 	if c._c != nil {
-		C.mdbxgo_cursor_close(c.handle())
+		// Not c.handle(): the extra inlined call puts Close over the inline budget.
+		C.mdbxgo_cursor_close(C.uintptr_t(uintptr(unsafe.Pointer(c._c))))
 		c.txn = nil
 		c._c = nil
 	}
@@ -274,17 +275,12 @@ func (c *Cursor) getValEmpty(op uint) C.mdbxgo_val_result {
 //
 // See mdb_cursor_get.
 func (c *Cursor) getVal(setkey, setval []byte, op uint) C.mdbxgo_val_result {
-	var k, v *C.char
-	if len(setkey) > 0 {
-		k = (*C.char)(unsafe.Pointer(&setkey[0]))
-	}
-	if len(setval) > 0 {
-		v = (*C.char)(unsafe.Pointer(&setval[0]))
-	}
+	// SliceData instead of a len check and &s[0] keeps getVal inlinable into Get;
+	// an empty slice gives a zero length, so C never reads the pointer.
 	return C.mdbxgo_cursor_get_val(
 		c.handle(),
-		k, C.size_t(len(setkey)),
-		v, C.size_t(len(setval)),
+		(*C.char)(unsafe.Pointer(unsafe.SliceData(setkey))), C.size_t(len(setkey)),
+		(*C.char)(unsafe.Pointer(unsafe.SliceData(setval))), C.size_t(len(setval)),
 		C.MDBX_cursor_op(op),
 	)
 }
