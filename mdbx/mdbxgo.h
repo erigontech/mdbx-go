@@ -17,9 +17,9 @@
  *      https://github.com/golang/go/issues/15048
  *      https://github.com/bmatsuo/lmdb-go/issues/63
  * */
-int mdbxgo_del(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn);
+int mdbxgo_del(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn);
 int mdbxgo_put1(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags);
-int mdbxgo_put2(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
+int mdbxgo_put2(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
 int mdbxgo_cursor_put1(MDBX_cursor *cur, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags);
 int mdbxgo_cursor_put2(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
 int mdbxgo_cursor_putmulti(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, size_t vstride, MDBX_put_flags_t flags);
@@ -64,7 +64,15 @@ mdbxgo_uint_result       mdbxgo_dbi_open(MDBX_txn *txn, const char *name, MDBX_d
 mdbxgo_uint_result       mdbxgo_dbi_open_ex(MDBX_txn *txn, const char *name, MDBX_db_flags_t flags, MDBX_cmp_func *cmp, MDBX_cmp_func *dcmp);
 
 typedef struct { int err; MDBX_commit_latency lat; } mdbxgo_commit_result;
-mdbxgo_commit_result     mdbxgo_txn_commit_ex(MDBX_txn *txn);
+mdbxgo_commit_result     mdbxgo_txn_commit_ex(uintptr_t txn);
+typedef struct { int err; MDBX_txn *txn; } mdbxgo_txn_result;
+mdbxgo_txn_result        mdbxgo_txn_begin(uintptr_t env, uintptr_t parent, MDBX_txn_flags_t flags);
+int                      mdbxgo_txn_abort(uintptr_t txn);
+int                      mdbxgo_txn_reset(uintptr_t txn);
+int                      mdbxgo_txn_renew(uintptr_t txn);
+typedef struct { int err; MDBX_cursor *cur; } mdbxgo_cursor_result;
+mdbxgo_cursor_result     mdbxgo_cursor_open(uintptr_t txn, MDBX_dbi dbi);
+void                     mdbxgo_cursor_close(uintptr_t cur);
 mdbxgo_commit_result     mdbxgo_txn_checkpoint(MDBX_txn *txn, MDBX_txn_flags_t weakening);
 mdbxgo_commit_result     mdbxgo_txn_commit_embark_read(MDBX_txn **ptxn);
 
