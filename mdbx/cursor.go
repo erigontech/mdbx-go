@@ -101,7 +101,9 @@ const (
 type Cursor struct {
 	noCopy noCopy
 	txn    *Txn
-	_c     *C.MDBX_cursor
+	// Hot wrappers pass _c to C as uintptr_t: cgo adds a run-time check call for
+	// each pointer argument, and that call keeps the wrappers from inlining.
+	_c *C.MDBX_cursor
 }
 
 // Open binds an unopened Cursor to the table in place. Unlike Txn.OpenCursor it
@@ -117,7 +119,7 @@ func (c *Cursor) Open(txn *Txn, db DBI) error {
 	if c._c != nil {
 		return errors.New("mdbx.Cursor.Open: cursor is already open")
 	}
-	r := C.mdbxgo_cursor_open(txn.handle(), C.MDBX_dbi(db))
+	r := C.mdbxgo_cursor_open(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(db))
 	if r.err != success {
 		return operrno("mdbx_cursor_open", r.err)
 	}
@@ -187,7 +189,6 @@ func (c *Cursor) Close() {
 		return
 	}
 	if c._c != nil {
-		// Not c.handle(): the extra inlined call puts Close over the inline budget.
 		C.mdbxgo_cursor_close(C.uintptr_t(uintptr(unsafe.Pointer(c._c))))
 		c.txn = nil
 		c._c = nil
@@ -258,16 +259,12 @@ func (c *Cursor) Get(setkey, setval []byte, op uint) (key, val []byte, err error
 	return key, val, nil
 }
 
-// handle passes the C cursor as an integer: cgo adds a run-time check call for each pointer
-// argument, which always passes for a C pointer and keeps the small wrappers from inlining.
-func (c *Cursor) handle() C.uintptr_t { return C.uintptr_t(uintptr(unsafe.Pointer(c._c))) }
-
 // getValEmpty retrieves items from the database without using given key or value
 // data for reference (Next, First, Last, etc).
 //
 // See mdb_cursor_get.
 func (c *Cursor) getValEmpty(op uint) C.mdbxgo_val_result {
-	return C.mdbxgo_cursor_get_empty(c.handle(), C.MDBX_cursor_op(op))
+	return C.mdbxgo_cursor_get_empty(C.uintptr_t(uintptr(unsafe.Pointer(c._c))), C.MDBX_cursor_op(op))
 }
 
 // getVal retrieves items from the database using key and value data for
@@ -278,7 +275,7 @@ func (c *Cursor) getVal(setkey, setval []byte, op uint) C.mdbxgo_val_result {
 	// SliceData instead of a len check and &s[0] keeps getVal inlinable into Get;
 	// an empty slice gives a zero length, so C never reads the pointer.
 	return C.mdbxgo_cursor_get_val(
-		c.handle(),
+		C.uintptr_t(uintptr(unsafe.Pointer(c._c))),
 		(*C.char)(unsafe.Pointer(unsafe.SliceData(setkey))), C.size_t(len(setkey)),
 		(*C.char)(unsafe.Pointer(unsafe.SliceData(setval))), C.size_t(len(setval)),
 		C.MDBX_cursor_op(op),
@@ -300,7 +297,7 @@ func (c *Cursor) Put(key, val []byte, flags uint) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_cursor_put2(
-		c.handle(),
+		C.uintptr_t(uintptr(unsafe.Pointer(c._c))),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 		C.MDBX_put_flags_t(flags),
@@ -371,7 +368,7 @@ func (c *Cursor) PutCurrent(key, val []byte) error {
 //
 // See mdb_cursor_del.
 func (c *Cursor) Del(flags uint) error {
-	ret := C.mdbxgo_cursor_del(c.handle(), C.MDBX_put_flags_t(flags))
+	ret := C.mdbxgo_cursor_del(C.uintptr_t(uintptr(unsafe.Pointer(c._c))), C.MDBX_put_flags_t(flags))
 	return operrno("mdbx_cursor_del", ret)
 }
 
@@ -549,7 +546,7 @@ func DistributeCursors(first, last *Cursor, cursors []*Cursor, deepness uint) (a
 //
 // See mdb_cursor_count.
 func (c *Cursor) Count() (uint64, error) {
-	r := C.mdbxgo_cursor_count(c.handle())
+	r := C.mdbxgo_cursor_count(C.uintptr_t(uintptr(unsafe.Pointer(c._c))))
 	if r.err != success {
 		return 0, operrno("mdbx_cursor_count", r.err)
 	}

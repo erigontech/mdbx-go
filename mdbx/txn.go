@@ -66,7 +66,7 @@ type Txn struct {
 	noCopy noCopy
 
 	env  *Env
-	_txn *C.MDBX_txn
+	_txn *C.MDBX_txn // passed to hot wrappers as uintptr_t, like Cursor._c
 	// val is scratch space for Txn.Get and the PutReserve paths: passing the
 	// address of a local C.MDBX_val into cgo would force a heap escape per
 	// call.
@@ -110,7 +110,7 @@ func beginTxn(env *Env, parent *Txn, flags uint) (*Txn, error) {
 
 	var ptxn C.uintptr_t
 	if parent != nil {
-		ptxn = parent.handle()
+		ptxn = C.uintptr_t(uintptr(unsafe.Pointer(parent._txn)))
 	}
 	r := C.mdbxgo_txn_begin(C.uintptr_t(uintptr(unsafe.Pointer(env._env))), ptxn, C.MDBX_txn_flags_t(flags))
 	if r.err != success {
@@ -145,9 +145,6 @@ func (txn *Txn) ID() uint64 {
 
 	return txn.id
 }
-
-// handle passes the C txn as an integer, like Cursor.handle.
-func (txn *Txn) handle() C.uintptr_t { return C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))) }
 
 func (txn *Txn) getID() uint64 {
 	return uint64(C.mdbx_txn_id(txn._txn))
@@ -273,7 +270,7 @@ type CommitLatencyGC struct {
 
 func (txn *Txn) commit() (CommitLatency, error) {
 	txn.strictThreadCheck()
-	r := C.mdbxgo_txn_commit_ex(txn.handle())
+	r := C.mdbxgo_txn_commit_ex(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 	txn.clearTxn()
 	s := buildCommitLatency(&r.lat)
 	if r.err != success {
@@ -356,7 +353,7 @@ func (txn *Txn) abort() {
 		txn.strictThreadCheck()
 	}
 	if txn.env._env != nil {
-		C.mdbxgo_txn_abort(txn.handle())
+		C.mdbxgo_txn_abort(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 	}
 
 	txn.clearTxn()
@@ -480,7 +477,7 @@ func (txn *Txn) Reset() error {
 }
 
 func (txn *Txn) reset() error {
-	ret := C.mdbxgo_txn_reset(txn.handle())
+	ret := C.mdbxgo_txn_reset(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 	txn.resetID()
 	txn.parked = false // a parked txn may be reset directly, which un-parks it
 	return operrno("mdbx_txn_reset", ret)
@@ -499,7 +496,7 @@ func (txn *Txn) Renew() error {
 }
 
 func (txn *Txn) renew() error {
-	ret := C.mdbxgo_txn_renew(txn.handle())
+	ret := C.mdbxgo_txn_renew(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 
 	// mdbx_txn_renew causes txn._txn to pick up a new transaction ID.  It's
 	// slightly confusing in the LMDB docs.  Txn ID corresponds to database
@@ -1033,7 +1030,7 @@ func (txn *Txn) Get(dbi DBI, key []byte) ([]byte, error) {
 	if len(key) > 0 {
 		k = (*C.char)(unsafe.Pointer(&key[0]))
 	}
-	r := C.mdbxgo_get(txn.handle(), C.MDBX_dbi(dbi), k, C.size_t(len(key)))
+	r := C.mdbxgo_get(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi), k, C.size_t(len(key)))
 	if err := operrno("mdbx_get", r.err); err != nil {
 		return nil, err
 	}
@@ -1052,7 +1049,7 @@ func (txn *Txn) Put(dbi DBI, key, val []byte, flags uint) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_put2(
-		txn.handle(), C.MDBX_dbi(dbi),
+		C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 		C.MDBX_put_flags_t(flags),
@@ -1100,7 +1097,7 @@ func (txn *Txn) Del(dbi DBI, key, val []byte) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_del(
-		txn.handle(), C.MDBX_dbi(dbi),
+		C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 	)
