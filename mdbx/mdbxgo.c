@@ -104,8 +104,9 @@ mdbxgo_val_result mdbxgo_cursor_get_empty(uintptr_t cur, MDBX_cursor_op op) {
 mdbxgo_val_result mdbxgo_cursor_get_val(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op) {
     mdbxgo_val_result r = {0};
     MDBX_val key = {0}, val = {0};
-    MDBXGO_SET_VAL(&key, kn, kdata);
-    MDBXGO_SET_VAL(&val, vn, vdata);
+    /* libmdbx tells "no value" by a NULL iov_base, so empty Go slices must arrive as NULL. */
+    MDBXGO_SET_VAL(&key, kn, kn ? kdata : NULL);
+    MDBXGO_SET_VAL(&val, vn, vn ? vdata : NULL);
     r.err = mdbx_cursor_get((MDBX_cursor *)cur, &key, &val, op);
     MDBXGO_SET_VAL_RESULT(r, key, val);
     return r;

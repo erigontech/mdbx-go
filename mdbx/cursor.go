@@ -273,7 +273,7 @@ func (c *Cursor) getValEmpty(op uint) C.mdbxgo_val_result {
 // See mdb_cursor_get.
 func (c *Cursor) getVal(setkey, setval []byte, op uint) C.mdbxgo_val_result {
 	// SliceData instead of a len check and &s[0] keeps getVal inlinable into Get;
-	// an empty slice gives a zero length, so C never reads the pointer.
+	// the C side maps an empty slice to NULL.
 	return C.mdbxgo_cursor_get_val(
 		C.uintptr_t(uintptr(unsafe.Pointer(c._c))),
 		(*C.char)(unsafe.Pointer(unsafe.SliceData(setkey))), C.size_t(len(setkey)),
