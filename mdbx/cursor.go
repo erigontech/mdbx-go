@@ -107,8 +107,6 @@ type Cursor struct {
 // Open binds an unopened Cursor to the table in place. Unlike Txn.OpenCursor it
 // does not allocate the Cursor, so callers may embed Cursor by value. Close is
 // still required.
-//
-//nolint:gocritic // reason: false positive on dupSubExpr
 func (c *Cursor) Open(txn *Txn, db DBI) error {
 	if c == nil {
 		return errors.New("mdbx.Cursor.Open: nil cursor: Open initializes in place, so it needs an addressable Cursor")

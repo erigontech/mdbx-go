@@ -99,8 +99,6 @@ type Txn struct {
 
 // beginTxn does not lock the OS thread which is a prerequisite for creating a
 // write transaction.
-//
-//nolint:gocritic // false positive on dupSubExpr
 func beginTxn(env *Env, parent *Txn, flags uint) (*Txn, error) {
 	txn := &Txn{
 		readonly: flags&Readonly != 0,
@@ -1026,8 +1024,6 @@ func (txn *Txn) subFlag(flags uint, fn TxnOp) error {
 // it must live longer.
 //
 // See mdbx_get.
-//
-//nolint:gocritic // false positive on dupSubExpr
 func (txn *Txn) Get(dbi DBI, key []byte) ([]byte, error) {
 	var k *C.char
 	if len(key) > 0 {
