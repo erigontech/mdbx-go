@@ -213,3 +213,33 @@ func BenchmarkCursorPrune(b *testing.B) {
 		})
 	})
 }
+
+func BenchmarkCursorPut(b *testing.B) {
+	env, _ := setup(b)
+	keys := make([][]byte, b.N)
+	for i := range keys {
+		keys[i] = u64(uint64(i))
+	}
+	if err := env.Update(func(txn *Txn) error {
+		db, err := txn.OpenDBISimple("put", Create)
+		if err != nil {
+			return err
+		}
+		c, err := txn.OpenCursor(db)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			if err := c.Put(keys[i], keys[i], Append); err != nil {
+				return err
+			}
+		}
+		b.StopTimer()
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+}

@@ -1029,19 +1029,11 @@ func (txn *Txn) Get(dbi DBI, key []byte) ([]byte, error) {
 	if len(key) > 0 {
 		k = (*C.char)(unsafe.Pointer(&key[0]))
 	}
-	ret := C.mdbxgo_get(
-		txn._txn, C.MDBX_dbi(dbi),
-		k, C.size_t(len(key)),
-		&txn.val,
-	)
-	err := operrno("mdbx_get", ret)
-	if err != nil {
-		txn.val = C.MDBX_val{}
+	r := C.mdbxgo_get(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi), k, C.size_t(len(key)))
+	if err := operrno("mdbx_get", r.err); err != nil {
 		return nil, err
 	}
-	b := castToBytes(&txn.val)
-	txn.val = C.MDBX_val{}
-	return b, nil
+	return castToBytesRaw(unsafe.Pointer(r.vbase), r.vlen), nil
 }
 
 // Put stores an item in database dbi.

@@ -49,10 +49,14 @@ int mdbxgo_del(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata,
     return mdbx_del(txn, dbi, &key, NULL);
 }
 
-int mdbxgo_get(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *val) {
-    MDBX_val key;
+mdbxgo_val_result mdbxgo_get(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn) {
+    mdbxgo_val_result r = {0};
+    MDBX_val key, val = {0};
     MDBXGO_SET_VAL(&key, kn, kdata);
-    return mdbx_get(txn, dbi, &key, val);
+    r.err = mdbx_get((MDBX_txn *)txn, dbi, &key, &val);
+    r.vbase = val.iov_base;
+    r.vlen = val.iov_len;
+    return r;
 }
 
 int mdbxgo_put2(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
@@ -68,11 +72,11 @@ int mdbxgo_put1(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *v
     return mdbx_put(txn, dbi, &key, val, flags);
 }
 
-int mdbxgo_cursor_put2(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
+int mdbxgo_cursor_put2(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
     MDBX_val key, val;
     MDBXGO_SET_VAL(&key, kn, kdata);
     MDBXGO_SET_VAL(&val, vn, vdata);
-    return mdbx_cursor_put(cur, &key, &val, flags);
+    return mdbx_cursor_put((MDBX_cursor *)cur, &key, &val, flags);
 }
 
 int mdbxgo_cursor_put1(MDBX_cursor *cur, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags) {

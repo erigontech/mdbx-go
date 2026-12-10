@@ -305,7 +305,7 @@ func (c *Cursor) Put(key, val []byte, flags uint) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_cursor_put2(
-		c._c,
+		c.handle(),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 		C.MDBX_put_flags_t(flags),
