@@ -384,6 +384,52 @@ func (c *Cursor) RangeDel(mode uint) (numberAffected uint64, err error) {
 	return uint64(r.val), nil
 }
 
+// PruneDupsResult reports one Cursor.PruneDups call.
+type PruneDupsResult struct {
+	ScannedKeys uint64
+	DeletedVals uint64
+	// DeletedDups counts the deleted values of the keys that had more than one
+	// value and lost all of them.
+	DeletedDups uint64
+	Done        bool // the scan reached the end of the table
+}
+
+// PruneDups deletes the values v with from <= v < to. It scans at most maxKeys
+// keys forward, from the key the cursor rests on. Unless Done is set, the
+// cursor then rests on the next key to scan. A cursor that rests on no key has
+// nothing to scan: Done is set. A nil to means no upper bound.
+//
+// The bounds compare in the default value order of a DupSort table: bytewise,
+// and a value that starts with a bound is at or above it. So the bounds work as
+// prefixes. For example, with 8-byte bounds a value is in range when its first
+// 8 bytes are.
+//
+// A table that sorts its values in another way cannot use it. PruneDups returns
+// Incompatible for a table with ReverseDup or MDBX_INTEGERDUP. It cannot detect
+// a custom value comparator: do not use it on such a table.
+//
+// A maxKeys of 0 is an error. With an error, the result still counts the work
+// done before it, and that work stays in the transaction.
+//
+// The loop runs in C: one cgo call per maxKeys keys, where the same loop built
+// from Get and Del costs several cgo calls per key.
+func (c *Cursor) PruneDups(from, to []byte, maxKeys uint64) (PruneDupsResult, error) {
+	b := C.mdbxgo_prune_bounds{from_n: C.size_t(len(from)), to_n: C.size_t(len(to)), has_to: C.bool(to != nil)}
+	if len(from) > 0 {
+		b.from = (*C.char)(unsafe.Pointer(&from[0]))
+	}
+	if len(to) > 0 {
+		b.to = (*C.char)(unsafe.Pointer(&to[0]))
+	}
+	r := C.mdbxgo_cursor_prune_dups(c._c, b, C.uint64_t(maxKeys))
+	return PruneDupsResult{
+		ScannedKeys: uint64(r.scanned_keys),
+		DeletedVals: uint64(r.deleted_vals),
+		DeletedDups: uint64(r.deleted_dups),
+		Done:        bool(r.done),
+	}, operrno("mdbxgo_cursor_prune_dups", r.err)
+}
+
 // cptr returns c's underlying C cursor, or NULL when c is nil. The range/
 // distribution APIs accept a nil bound cursor to mean "the start/end of the
 // table", which maps to a NULL MDBX_cursor* on the C side.

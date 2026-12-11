@@ -147,6 +147,103 @@ mdbxgo_size_result mdbxgo_cursor_count(uintptr_t cur) {
     return r;
 }
 
+/* Compares v with the bound b in the default value order of a DupSort table:
+ * memcmp over the shorter length, then the shorter one first. So a bound works
+ * as a prefix: every value that starts with b compares at or above b. */
+static inline int mdbxgo_cmp_bound(const MDBX_val *v, const char *b, size_t bn) {
+    size_t n = v->iov_len < bn ? v->iov_len : bn;
+    int c = n ? memcmp(v->iov_base, b, n) : 0;
+    if (c != 0)
+        return c;
+    return (v->iov_len > bn) - (v->iov_len < bn);
+}
+
+static inline bool mdbxgo_at_or_above_from(const mdbxgo_prune_bounds *b, const MDBX_val *v) {
+    return mdbxgo_cmp_bound(v, b->from, b->from_n) >= 0;
+}
+
+static inline bool mdbxgo_below_to(const mdbxgo_prune_bounds *b, const MDBX_val *v) {
+    return !b->has_to || mdbxgo_cmp_bound(v, b->to, b->to_n) < 0;
+}
+
+/* Deletes the current key with all its values. */
+static int mdbxgo_prune_whole_key(MDBX_cursor *cur, mdbxgo_prune_result *r) {
+    size_t vals = 0;
+    int rc = mdbx_cursor_count(cur, &vals);
+    if (rc == MDBX_SUCCESS)
+        rc = mdbx_cursor_del(cur, MDBX_ALLDUPS);
+    if (rc != MDBX_SUCCESS)
+        return rc;
+    if (vals > 1)
+        r->deleted_dups += vals;
+    r->deleted_vals += vals;
+    return MDBX_SUCCESS;
+}
+
+/* Deletes the values of the current key in [from, to). The values are sorted,
+ * so the first one at or above to ends the walk. */
+static int mdbxgo_prune_values_in_range(MDBX_cursor *cur, const mdbxgo_prune_bounds *b, mdbxgo_prune_result *r) {
+    MDBX_val key = {0}, val = {0};
+    int rc = mdbx_cursor_get(cur, &key, &val, MDBX_FIRST_DUP);
+    for (; rc == MDBX_SUCCESS; rc = mdbx_cursor_get(cur, &key, &val, MDBX_NEXT_DUP)) {
+        if (!mdbxgo_below_to(b, &val))
+            return MDBX_SUCCESS;
+        if (!mdbxgo_at_or_above_from(b, &val))
+            continue;
+        rc = mdbx_cursor_del(cur, MDBX_CURRENT);
+        if (rc != MDBX_SUCCESS)
+            return rc;
+        r->deleted_vals++;
+    }
+    return rc == MDBX_NOTFOUND ? MDBX_SUCCESS : rc;
+}
+
+/* Prunes the key the cursor rests on. first_val is the first value of that key. */
+static int mdbxgo_prune_key(MDBX_cursor *cur, const MDBX_val *first_val, const mdbxgo_prune_bounds *b, mdbxgo_prune_result *r) {
+    /* The values are sorted, so the first and the last value bound the key. */
+    MDBX_val key = {0}, last_val = {0};
+    int rc = mdbx_cursor_get(cur, &key, &last_val, MDBX_LAST_DUP);
+    if (rc != MDBX_SUCCESS)
+        return rc;
+
+    if (!mdbxgo_at_or_above_from(b, &last_val) || !mdbxgo_below_to(b, first_val))
+        return MDBX_SUCCESS;
+    if (mdbxgo_at_or_above_from(b, first_val) && mdbxgo_below_to(b, &last_val))
+        return mdbxgo_prune_whole_key(cur, r);
+    return mdbxgo_prune_values_in_range(cur, b, r);
+}
+
+mdbxgo_prune_result mdbxgo_cursor_prune_dups(MDBX_cursor *cur, mdbxgo_prune_bounds b, uint64_t max_keys) {
+    mdbxgo_prune_result r = {0};
+    if (max_keys == 0) {
+        r.err = MDBX_EINVAL;
+        return r;
+    }
+    /* The bounds compare bytewise, so the table must sort its values the same way. */
+    unsigned flags = 0, state = 0;
+    r.err = mdbx_dbi_flags_ex(mdbx_cursor_txn(cur), mdbx_cursor_dbi(cur), &flags, &state);
+    if (r.err != MDBX_SUCCESS)
+        return r;
+    if (flags & (MDBX_REVERSEDUP | MDBX_INTEGERDUP)) {
+        r.err = MDBX_INCOMPATIBLE;
+        return r;
+    }
+    MDBX_val key = {0}, val = {0};
+
+    /* MDBX_FIRST_DUP: the caller may have left the cursor on any value of the key. */
+    int rc = mdbx_cursor_get(cur, &key, &val, MDBX_FIRST_DUP);
+    for (; rc == MDBX_SUCCESS && r.scanned_keys < max_keys; rc = mdbx_cursor_get(cur, &key, &val, MDBX_NEXT_NODUP)) {
+        r.scanned_keys++;
+        r.err = mdbxgo_prune_key(cur, &val, &b, &r);
+        if (r.err != MDBX_SUCCESS)
+            return r;
+    }
+    r.done = rc == MDBX_NOTFOUND || rc == MDBX_ENODATA;
+    if (!r.done)
+        r.err = rc; /* MDBX_SUCCESS when max_keys ended the scan */
+    return r;
+}
+
 mdbxgo_u64_result mdbxgo_cursor_bunch_delete(MDBX_cursor *cur, MDBX_bunch_action_t mode) {
     mdbxgo_u64_result r = {0};
     r.err = mdbx_cursor_bunch_delete(cur, mode, &r.val);
