@@ -39,27 +39,31 @@ int mdbxgo_reader_list(MDBX_env *env, size_t ctx) {
     return mdbx_reader_list(env, &mdbxgo_reader_list_proxy, (void *)ctx);
 }
 
-int mdbxgo_del(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn) {
+int mdbxgo_del(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn) {
     MDBX_val key, val;
     MDBXGO_SET_VAL(&key, kn, kdata);
     if (vdata) {
         MDBXGO_SET_VAL(&val, vn, vdata);
-        return mdbx_del(txn, dbi, &key, &val);
+        return mdbx_del((MDBX_txn *)txn, dbi, &key, &val);
     }
-    return mdbx_del(txn, dbi, &key, NULL);
+    return mdbx_del((MDBX_txn *)txn, dbi, &key, NULL);
 }
 
-int mdbxgo_get(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *val) {
-    MDBX_val key;
+mdbxgo_val_result mdbxgo_get(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn) {
+    mdbxgo_val_result r = {0};
+    MDBX_val key, val = {0};
     MDBXGO_SET_VAL(&key, kn, kdata);
-    return mdbx_get(txn, dbi, &key, val);
+    r.err = mdbx_get((MDBX_txn *)txn, dbi, &key, &val);
+    r.vbase = val.iov_base;
+    r.vlen = val.iov_len;
+    return r;
 }
 
-int mdbxgo_put2(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
+int mdbxgo_put2(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
     MDBX_val key, val;
     MDBXGO_SET_VAL(&key, kn, kdata);
     MDBXGO_SET_VAL(&val, vn, vdata);
-    return mdbx_put(txn, dbi, &key, &val, flags);
+    return mdbx_put((MDBX_txn *)txn, dbi, &key, &val, flags);
 }
 
 int mdbxgo_put1(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags) {
@@ -68,11 +72,11 @@ int mdbxgo_put1(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *v
     return mdbx_put(txn, dbi, &key, val, flags);
 }
 
-int mdbxgo_cursor_put2(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
+int mdbxgo_cursor_put2(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags) {
     MDBX_val key, val;
     MDBXGO_SET_VAL(&key, kn, kdata);
     MDBXGO_SET_VAL(&val, vn, vdata);
-    return mdbx_cursor_put(cur, &key, &val, flags);
+    return mdbx_cursor_put((MDBX_cursor *)cur, &key, &val, flags);
 }
 
 int mdbxgo_cursor_put1(MDBX_cursor *cur, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags) {
@@ -89,22 +93,27 @@ int mdbxgo_cursor_putmulti(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata
     return mdbx_cursor_put(cur, &key, &val[0], flags);
 }
 
-mdbxgo_val_result mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op) {
+mdbxgo_val_result mdbxgo_cursor_get_empty(uintptr_t cur, MDBX_cursor_op op) {
     mdbxgo_val_result r = {0};
     MDBX_val key = {0}, val = {0};
-    r.err = mdbx_cursor_get(cur, &key, &val, op);
+    r.err = mdbx_cursor_get((MDBX_cursor *)cur, &key, &val, op);
     MDBXGO_SET_VAL_RESULT(r, key, val);
     return r;
 }
 
-mdbxgo_val_result mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op) {
+mdbxgo_val_result mdbxgo_cursor_get_val(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op) {
     mdbxgo_val_result r = {0};
     MDBX_val key = {0}, val = {0};
-    MDBXGO_SET_VAL(&key, kn, kdata);
-    MDBXGO_SET_VAL(&val, vn, vdata);
-    r.err = mdbx_cursor_get(cur, &key, &val, op);
+    /* libmdbx tells "no value" by a NULL iov_base, so empty Go slices must arrive as NULL. */
+    MDBXGO_SET_VAL(&key, kn, kn ? kdata : NULL);
+    MDBXGO_SET_VAL(&val, vn, vn ? vdata : NULL);
+    r.err = mdbx_cursor_get((MDBX_cursor *)cur, &key, &val, op);
     MDBXGO_SET_VAL_RESULT(r, key, val);
     return r;
+}
+
+int mdbxgo_cursor_del(uintptr_t cur, MDBX_put_flags_t flags) {
+    return mdbx_cursor_del((MDBX_cursor *)cur, flags);
 }
 
 /* Compare two items lexically */
@@ -132,9 +141,9 @@ mdbxgo_val_result mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata, size_
     return r;
 }
 
-mdbxgo_size_result mdbxgo_cursor_count(MDBX_cursor *cur) {
+mdbxgo_size_result mdbxgo_cursor_count(uintptr_t cur) {
     mdbxgo_size_result r = {0};
-    r.err = mdbx_cursor_count(cur, &r.val);
+    r.err = mdbx_cursor_count((MDBX_cursor *)cur, &r.val);
     return r;
 }
 
@@ -256,11 +265,29 @@ mdbxgo_uint_result mdbxgo_dbi_open_ex(MDBX_txn *txn, const char *name, MDBX_db_f
     return r;
 }
 
-mdbxgo_commit_result mdbxgo_txn_commit_ex(MDBX_txn *txn) {
+mdbxgo_commit_result mdbxgo_txn_commit_ex(uintptr_t txn) {
     mdbxgo_commit_result r = {0};
-    r.err = mdbx_txn_commit_ex(txn, &r.lat);
+    r.err = mdbx_txn_commit_ex((MDBX_txn *)txn, &r.lat);
     return r;
 }
+
+mdbxgo_txn_result mdbxgo_txn_begin(uintptr_t env, uintptr_t parent, MDBX_txn_flags_t flags) {
+    mdbxgo_txn_result r = {0};
+    r.err = mdbx_txn_begin((MDBX_env *)env, (MDBX_txn *)parent, flags, &r.txn);
+    return r;
+}
+
+int mdbxgo_txn_abort(uintptr_t txn) { return mdbx_txn_abort((MDBX_txn *)txn); }
+int mdbxgo_txn_reset(uintptr_t txn) { return mdbx_txn_reset((MDBX_txn *)txn); }
+int mdbxgo_txn_renew(uintptr_t txn) { return mdbx_txn_renew((MDBX_txn *)txn); }
+
+mdbxgo_cursor_result mdbxgo_cursor_open(uintptr_t txn, MDBX_dbi dbi) {
+    mdbxgo_cursor_result r = {0};
+    r.err = mdbx_cursor_open((MDBX_txn *)txn, dbi, &r.cur);
+    return r;
+}
+
+void mdbxgo_cursor_close(uintptr_t cur) { mdbx_cursor_close((MDBX_cursor *)cur); }
 
 mdbxgo_commit_result mdbxgo_txn_checkpoint(MDBX_txn *txn, MDBX_txn_flags_t weakening) {
     mdbxgo_commit_result r = {0};

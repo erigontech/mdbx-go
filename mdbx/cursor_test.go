@@ -485,6 +485,48 @@ func TestCursor_Get_op_Set_bytesBuffer(t *testing.T) {
 	}
 }
 
+// An empty non-nil value must act like nil: libmdbx checks iov_base, not
+// iov_len, to tell "no value" for SetLowerBound in a DupSort table.
+func TestCursor_Get_SetLowerBound_EmptyValue(t *testing.T) {
+	env, _ := setup(t)
+
+	var dbi DBI
+	if err := env.Update(func(txn *Txn) (err error) {
+		dbi, err = txn.OpenDBISimple("test", DupSort|DupFixed|Create)
+		if err != nil {
+			return err
+		}
+		for _, v := range []string{"v1", "v2"} {
+			if err := txn.Put(dbi, []byte("k"), []byte(v), 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := env.View(func(txn *Txn) error {
+		cur, err := txn.OpenCursor(dbi)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+
+		key, val, err := cur.Get([]byte("k"), make([]byte, 0, 1), SetLowerBound)
+		if err != nil {
+			return err
+		}
+		if string(key) != "k" || string(val) != "v1" {
+			t.Errorf("Get(k, empty, SetLowerBound) = %q/%q, want k/v1", key, val)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
 func TestCursor_Get_DupFixed(t *testing.T) {
 	env, _ := setup(t)
 

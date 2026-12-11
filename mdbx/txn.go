@@ -66,7 +66,7 @@ type Txn struct {
 	noCopy noCopy
 
 	env  *Env
-	_txn *C.MDBX_txn
+	_txn *C.MDBX_txn // passed to hot wrappers as uintptr_t, like Cursor._c
 	// val is scratch space for Txn.Get and the PutReserve paths: passing the
 	// address of a local C.MDBX_val into cgo would force a heap escape per
 	// call.
@@ -99,8 +99,6 @@ type Txn struct {
 
 // beginTxn does not lock the OS thread which is a prerequisite for creating a
 // write transaction.
-//
-//nolint:gocritic // false positive on dupSubExpr
 func beginTxn(env *Env, parent *Txn, flags uint) (*Txn, error) {
 	txn := &Txn{
 		readonly: flags&Readonly != 0,
@@ -110,14 +108,15 @@ func beginTxn(env *Env, parent *Txn, flags uint) (*Txn, error) {
 		txn.tid = threads.CurrentThreadID()
 	}
 
-	var ptxn *C.MDBX_txn
+	var ptxn C.uintptr_t
 	if parent != nil {
-		ptxn = parent._txn
+		ptxn = C.uintptr_t(uintptr(unsafe.Pointer(parent._txn)))
 	}
-	ret := C.mdbx_txn_begin(env._env, ptxn, C.MDBX_txn_flags_t(flags), &txn._txn)
-	if ret != success {
-		return nil, operrno("mdbx_txn_begin", ret)
+	r := C.mdbxgo_txn_begin(C.uintptr_t(uintptr(unsafe.Pointer(env._env))), ptxn, C.MDBX_txn_flags_t(flags))
+	if r.err != success {
+		return nil, operrno("mdbx_txn_begin", r.err)
 	}
+	txn._txn = r.txn
 	return txn, nil
 }
 
@@ -271,7 +270,7 @@ type CommitLatencyGC struct {
 
 func (txn *Txn) commit() (CommitLatency, error) {
 	txn.strictThreadCheck()
-	r := C.mdbxgo_txn_commit_ex(txn._txn)
+	r := C.mdbxgo_txn_commit_ex(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 	txn.clearTxn()
 	s := buildCommitLatency(&r.lat)
 	if r.err != success {
@@ -354,7 +353,7 @@ func (txn *Txn) abort() {
 		txn.strictThreadCheck()
 	}
 	if txn.env._env != nil {
-		C.mdbx_txn_abort(txn._txn)
+		C.mdbxgo_txn_abort(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 	}
 
 	txn.clearTxn()
@@ -478,7 +477,7 @@ func (txn *Txn) Reset() error {
 }
 
 func (txn *Txn) reset() error {
-	ret := C.mdbx_txn_reset(txn._txn)
+	ret := C.mdbxgo_txn_reset(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 	txn.resetID()
 	txn.parked = false // a parked txn may be reset directly, which un-parks it
 	return operrno("mdbx_txn_reset", ret)
@@ -497,7 +496,7 @@ func (txn *Txn) Renew() error {
 }
 
 func (txn *Txn) renew() error {
-	ret := C.mdbx_txn_renew(txn._txn)
+	ret := C.mdbxgo_txn_renew(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))))
 
 	// mdbx_txn_renew causes txn._txn to pick up a new transaction ID.  It's
 	// slightly confusing in the LMDB docs.  Txn ID corresponds to database
@@ -1026,26 +1025,16 @@ func (txn *Txn) subFlag(flags uint, fn TxnOp) error {
 // it must live longer.
 //
 // See mdbx_get.
-//
-//nolint:gocritic // false positive on dupSubExpr
 func (txn *Txn) Get(dbi DBI, key []byte) ([]byte, error) {
 	var k *C.char
 	if len(key) > 0 {
 		k = (*C.char)(unsafe.Pointer(&key[0]))
 	}
-	ret := C.mdbxgo_get(
-		txn._txn, C.MDBX_dbi(dbi),
-		k, C.size_t(len(key)),
-		&txn.val,
-	)
-	err := operrno("mdbx_get", ret)
-	if err != nil {
-		txn.val = C.MDBX_val{}
+	r := C.mdbxgo_get(C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi), k, C.size_t(len(key)))
+	if err := operrno("mdbx_get", r.err); err != nil {
 		return nil, err
 	}
-	b := castToBytes(&txn.val)
-	txn.val = C.MDBX_val{}
-	return b, nil
+	return castToBytesRaw(unsafe.Pointer(r.vbase), r.vlen), nil
 }
 
 // Put stores an item in database dbi.
@@ -1060,7 +1049,7 @@ func (txn *Txn) Put(dbi DBI, key, val []byte, flags uint) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_put2(
-		txn._txn, C.MDBX_dbi(dbi),
+		C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 		C.MDBX_put_flags_t(flags),
@@ -1108,7 +1097,7 @@ func (txn *Txn) Del(dbi DBI, key, val []byte) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_del(
-		txn._txn, C.MDBX_dbi(dbi),
+		C.uintptr_t(uintptr(unsafe.Pointer(txn._txn))), C.MDBX_dbi(dbi),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 	)
