@@ -17,12 +17,11 @@
  *      https://github.com/golang/go/issues/15048
  *      https://github.com/bmatsuo/lmdb-go/issues/63
  * */
-int mdbxgo_del(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn);
-int mdbxgo_get(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *val);
+int mdbxgo_del(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn);
 int mdbxgo_put1(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags);
-int mdbxgo_put2(MDBX_txn *txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
+int mdbxgo_put2(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
 int mdbxgo_cursor_put1(MDBX_cursor *cur, char *kdata, size_t kn, MDBX_val *val, MDBX_put_flags_t flags);
-int mdbxgo_cursor_put2(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
+int mdbxgo_cursor_put2(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_put_flags_t flags);
 int mdbxgo_cursor_putmulti(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, size_t vstride, MDBX_put_flags_t flags);
 /* mdbxgo_reader_list is a proxy for mdbx_reader_list that uses a special
  * callback proxy function to relay structured reader records over the
@@ -46,7 +45,7 @@ typedef struct { int err; int       val; } mdbxgo_int_result;
 typedef struct { int err; ptrdiff_t val; } mdbxgo_ptrdiff_result;
 typedef struct { int err; intptr_t pageSize, totalPages, availPages; } mdbxgo_sysraminfo_result;
 
-mdbxgo_size_result       mdbxgo_cursor_count(MDBX_cursor *cur);
+mdbxgo_size_result       mdbxgo_cursor_count(uintptr_t cur);
 mdbxgo_u64_result        mdbxgo_cursor_bunch_delete(MDBX_cursor *cur, MDBX_bunch_action_t mode);
 mdbxgo_u64_result        mdbxgo_cursor_delete_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including);
 mdbxgo_ptrdiff_result    mdbxgo_estimate_distance(const MDBX_cursor *first, const MDBX_cursor *last);
@@ -65,13 +64,23 @@ mdbxgo_uint_result       mdbxgo_dbi_open(MDBX_txn *txn, const char *name, MDBX_d
 mdbxgo_uint_result       mdbxgo_dbi_open_ex(MDBX_txn *txn, const char *name, MDBX_db_flags_t flags, MDBX_cmp_func *cmp, MDBX_cmp_func *dcmp);
 
 typedef struct { int err; MDBX_commit_latency lat; } mdbxgo_commit_result;
-mdbxgo_commit_result     mdbxgo_txn_commit_ex(MDBX_txn *txn);
+mdbxgo_commit_result     mdbxgo_txn_commit_ex(uintptr_t txn);
+typedef struct { int err; MDBX_txn *txn; } mdbxgo_txn_result;
+mdbxgo_txn_result        mdbxgo_txn_begin(uintptr_t env, uintptr_t parent, MDBX_txn_flags_t flags);
+int                      mdbxgo_txn_abort(uintptr_t txn);
+int                      mdbxgo_txn_reset(uintptr_t txn);
+int                      mdbxgo_txn_renew(uintptr_t txn);
+typedef struct { int err; MDBX_cursor *cur; } mdbxgo_cursor_result;
+mdbxgo_cursor_result     mdbxgo_cursor_open(uintptr_t txn, MDBX_dbi dbi);
+void                     mdbxgo_cursor_close(uintptr_t cur);
 mdbxgo_commit_result     mdbxgo_txn_checkpoint(MDBX_txn *txn, MDBX_txn_flags_t weakening);
 mdbxgo_commit_result     mdbxgo_txn_commit_embark_read(MDBX_txn **ptxn);
 
 typedef struct { int err; char *kbase; size_t klen; char *vbase; size_t vlen; } mdbxgo_val_result;
-mdbxgo_val_result        mdbxgo_cursor_get_empty(MDBX_cursor *cur, MDBX_cursor_op op);
-mdbxgo_val_result        mdbxgo_cursor_get_val(MDBX_cursor *cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
+mdbxgo_val_result        mdbxgo_get(uintptr_t txn, MDBX_dbi dbi, char *kdata, size_t kn);
+mdbxgo_val_result        mdbxgo_cursor_get_empty(uintptr_t cur, MDBX_cursor_op op);
+int                      mdbxgo_cursor_del(uintptr_t cur, MDBX_put_flags_t flags);
+mdbxgo_val_result        mdbxgo_cursor_get_val(uintptr_t cur, char *kdata, size_t kn, char *vdata, size_t vn, MDBX_cursor_op op);
 mdbxgo_val_result        mdbxgo_cursor_put_reserve(MDBX_cursor *cur, char *kdata, size_t kn, size_t vn, MDBX_put_flags_t flags);
 
 typedef struct {

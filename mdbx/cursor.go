@@ -107,8 +107,6 @@ type Cursor struct {
 // Open binds an unopened Cursor to the table in place. Unlike Txn.OpenCursor it
 // does not allocate the Cursor, so callers may embed Cursor by value. Close is
 // still required.
-//
-//nolint:gocritic // reason: false positive on dupSubExpr
 func (c *Cursor) Open(txn *Txn, db DBI) error {
 	if c == nil {
 		return errors.New("mdbx.Cursor.Open: nil cursor: Open initializes in place, so it needs an addressable Cursor")
@@ -119,10 +117,11 @@ func (c *Cursor) Open(txn *Txn, db DBI) error {
 	if c._c != nil {
 		return errors.New("mdbx.Cursor.Open: cursor is already open")
 	}
-	ret := C.mdbx_cursor_open(txn._txn, C.MDBX_dbi(db), &c._c)
-	if ret != success {
-		return operrno("mdbx_cursor_open", ret)
+	r := C.mdbxgo_cursor_open(txn.handle(), C.MDBX_dbi(db))
+	if r.err != success {
+		return operrno("mdbx_cursor_open", r.err)
 	}
+	c._c = r.cur
 	c.txn = txn
 	return nil
 }
@@ -188,7 +187,7 @@ func (c *Cursor) Close() {
 		return
 	}
 	if c._c != nil {
-		C.mdbx_cursor_close(c._c)
+		C.mdbxgo_cursor_close(c.handle())
 		c.txn = nil
 		c._c = nil
 	}
@@ -258,12 +257,16 @@ func (c *Cursor) Get(setkey, setval []byte, op uint) (key, val []byte, err error
 	return key, val, nil
 }
 
+// handle passes the C cursor as an integer: cgo adds a run-time check call for each pointer
+// argument, which always passes for a C pointer and keeps the small wrappers from inlining.
+func (c *Cursor) handle() C.uintptr_t { return C.uintptr_t(uintptr(unsafe.Pointer(c._c))) }
+
 // getValEmpty retrieves items from the database without using given key or value
 // data for reference (Next, First, Last, etc).
 //
 // See mdb_cursor_get.
 func (c *Cursor) getValEmpty(op uint) C.mdbxgo_val_result {
-	return C.mdbxgo_cursor_get_empty(c._c, C.MDBX_cursor_op(op))
+	return C.mdbxgo_cursor_get_empty(c.handle(), C.MDBX_cursor_op(op))
 }
 
 // getVal retrieves items from the database using key and value data for
@@ -279,7 +282,7 @@ func (c *Cursor) getVal(setkey, setval []byte, op uint) C.mdbxgo_val_result {
 		v = (*C.char)(unsafe.Pointer(&setval[0]))
 	}
 	return C.mdbxgo_cursor_get_val(
-		c._c,
+		c.handle(),
 		k, C.size_t(len(setkey)),
 		v, C.size_t(len(setval)),
 		C.MDBX_cursor_op(op),
@@ -301,7 +304,7 @@ func (c *Cursor) Put(key, val []byte, flags uint) error {
 		v = (*C.char)(unsafe.Pointer(&val[0]))
 	}
 	ret := C.mdbxgo_cursor_put2(
-		c._c,
+		c.handle(),
 		k, C.size_t(len(key)),
 		v, C.size_t(len(val)),
 		C.MDBX_put_flags_t(flags),
@@ -372,7 +375,7 @@ func (c *Cursor) PutCurrent(key, val []byte) error {
 //
 // See mdb_cursor_del.
 func (c *Cursor) Del(flags uint) error {
-	ret := C.mdbx_cursor_del(c._c, C.MDBX_put_flags_t(flags))
+	ret := C.mdbxgo_cursor_del(c.handle(), C.MDBX_put_flags_t(flags))
 	return operrno("mdbx_cursor_del", ret)
 }
 
@@ -550,7 +553,7 @@ func DistributeCursors(first, last *Cursor, cursors []*Cursor, deepness uint) (a
 //
 // See mdb_cursor_count.
 func (c *Cursor) Count() (uint64, error) {
-	r := C.mdbxgo_cursor_count(c._c)
+	r := C.mdbxgo_cursor_count(c.handle())
 	if r.err != success {
 		return 0, operrno("mdbx_cursor_count", r.err)
 	}
