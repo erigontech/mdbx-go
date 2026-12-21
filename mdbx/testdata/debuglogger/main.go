@@ -40,16 +40,20 @@ func check(err error) {
 }
 
 // logError makes libmdbx report an error, which it logs only with DbgErr set.
-func logError() {
+func logError(dir string) {
 	env, err := mdbx.NewEnv(mdbx.Default)
 	check(err)
 	defer env.Close()
-	if env.Open(filepath.Join(os.TempDir(), "mdbx-debug-logger-missing", "db"), 0, 0600) == nil {
+	if env.Open(filepath.Join(dir, "missing", "db"), 0, 0600) == nil {
 		panic("open of a missing directory succeeded")
 	}
 }
 
 func main() {
+	dir, err := os.MkdirTemp("", "mdbx-debug-logger")
+	check(err)
+	defer os.RemoveAll(dir)
+
 	env, err := mdbx.NewEnv(mdbx.Default)
 	check(err)
 	defer env.Close()
@@ -58,21 +62,21 @@ func main() {
 	// The callback itself retains its C function-pointer type in the helper.
 	logger := (*[0]byte)(C.callback().fn)
 	check(env.SetDebug(mdbx.LogLvlVerbose, mdbx.DbgErr, logger))
-	logError()
+	logError(dir)
 	first := C.log_count()
 	if first == 0 {
 		panic("custom logger was not called")
 	}
 
 	check(env.SetDebug(mdbx.LogLvlDoNotChange, mdbx.DbgDoNotChange, mdbx.LoggerDoNotChange))
-	logError()
+	logError(dir)
 	second := C.log_count()
 	if second <= first {
 		panic("LoggerDoNotChange replaced the callback")
 	}
 
 	check(env.SetDebug(mdbx.LogLvlDoNotChange, mdbx.DbgDoNotChange, nil))
-	logError()
+	logError(dir)
 	if C.log_count() != second {
 		panic("nil did not remove the callback")
 	}
