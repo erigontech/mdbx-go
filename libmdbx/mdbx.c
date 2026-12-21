@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-787-g07ef948f at 2026-12-06T12:10:38Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -1021,6 +1021,7 @@ enum txn_flags {
 };
 
 struct dbi_rename_undo;
+struct dbi_rebind_tracking;
 
 /* A database transaction.
  * Every operation requires a transaction handle. */
@@ -1062,6 +1063,11 @@ struct MDBX_txn {
   /* Отложенный undo переименований таблиц, выполненных в этой транзакции
      (см. dbi_rename_undo_t в dbi.c). */
   struct dbi_rename_undo *dbi_rename_undo;
+
+  /* Отложенный undo переключения реестра окружения при пересоздании таблицы
+     в этой транзакции (см. dbi_rebind_tracking_t в dbi.c), при commit вложенной
+     обязательство переходит к родителю. */
+  struct dbi_rebind_tracking *dbi_rebind_tracking;
 
   /* "Канареечные" маркеры/счетчики */
   MDBX_canary canary;
@@ -1290,6 +1296,34 @@ struct MDBX_env {
   osal_mmap_t dxb_mmap; /* The main data file */
 #define lazy_fd dxb_mmap.fd
   mdbx_filehandle_t dsync_fd, fd4meta;
+  /* The read-write ALIAS view of the datafile's meta-pages region: a second mapping/view of
+   * the same file, through which the commit without MDBX_WRITEMAP writes the metas with
+   * direct ordered stores. Exists only under the MDBX_META_RW_ALIAS build option (on by
+   * default; the option-off build runs the master's two-write pwrite protocol), i.e. the
+   * zero scrambled value below is the regular state of every option-off build. Only the
+   * XOR-scrambled base is ever stored and the decoded pointer exists only as a LOCAL of the
+   * commit-path and lifecycle functions - see the meta-rw-alias lemma of
+   * docs/engineering/libmdbx-invariants.md. */
+  struct {
+    /* Only the XOR-scrambled base is ever stored (`base ^ secret`), never the decoded
+     * pointer (see the comment above). */
+    uintptr_t scrambled;
+    /* the XOR-partner of the scrambled base, minted by meta_rw_secret_mint() */
+    uintptr_t secret;
+    /* the alias view's ACTUAL mapped length: the requested NUM_METAS-pages span clamped to the
+     * file/section sizes (a view may not exceed a section on Windows), used for every unmap,
+     * guard-span arithmetic and range assert - the clamp is decided once at the open and
+     * re-checked by every re-place, both in meta_rw_view_bytes(), and this field is its
+     * storage */
+    size_t length;
+    /* the pre-held slot's whole reservation, when the alias view was placed into it (0 = a
+     * candidate/plain placement): the POSIX unmap frees the whole reservation, the Windows one
+     * released it before the view was placed - either way the range is freed exactly once */
+    size_t slot_span;
+    /* whether the alias view was placed inside a guarded span (MDBX_META_RW_GUARD) - the
+     * destroy path must free what was actually placed, also for the unguarded fallback */
+    bool guarded;
+  } meta_rw;
 #if IS_WINDOWS
   HANDLE dxb_lock_event;
   HANDLE lck_lock_event;
@@ -1581,6 +1615,18 @@ MDBX_INTERNAL bool dxb_shrink_wanted(const geo_t *geo, pgno_t gc_height, size_t 
 
 MDBX_INTERNAL int __must_check_result dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending,
                                                       troika_t *const troika);
+/* The read-write alias of the meta-pages region (the meta-rw-alias lemma of
+ * docs/engineering/libmdbx-invariants.md): the lifecycle for env_close()/rthc_afterfork(), and the
+ * coherence check of the alias view against the main mapping for the open and the Windows reattach,
+ * and after the POSIX relocation. */
+MDBX_INTERNAL void meta_rw_alias_destroy(MDBX_env *env);
+MDBX_INTERNAL int meta_rw_alias_coherence(const MDBX_env *env, const void *alias_base);
+/* The alias view's length for the requested span, clamped to the file/section sizes as they
+ * are now (a view may not exceed a section on Windows): decided at the open and re-clamped by
+ * every re-place through this one helper, see dxb.c. */
+MDBX_INTERNAL size_t meta_rw_view_bytes(const MDBX_env *env, uint64_t requested);
+/* Re-places the alias relative to the moved base of the main mapping, see dxb.c. */
+MDBX_INTERNAL int meta_rw_alias_relocate_after_move(MDBX_env *env);
 #if defined(ENABLE_MEMCHECK) || defined(__SANITIZE_ADDRESS__)
 MDBX_INTERNAL void dxb_sanitize_head(MDBX_env *env, pgno_t used);
 MDBX_INTERNAL void dxb_sanitize_tail(MDBX_env *env, MDBX_txn *txn);
@@ -1688,10 +1734,8 @@ static inline sfr_t tree_search_foliage(MDBX_cursor *mc, const MDBX_val *key) {
   return mc->clc->k.search_foliage(mc, key);
 }
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
 MDBX_INTERNAL int tree_cutoff_twig(MDBX_cursor *mc, const pgno_t pgno, size_t deep, txnid_t parent_txnid,
                                    const bool whole_tree);
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
 MDBX_INTERNAL int tree_cutoff_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including);
 MDBX_INTERNAL int tree_drop(MDBX_cursor *mc);
 MDBX_INTERNAL int __must_check_result tree_rebalance(MDBX_cursor *mc);
@@ -1709,6 +1753,7 @@ MDBX_INTERNAL int __must_check_result tbl_fetch(MDBX_txn *txn, MDBX_cursor *mc, 
                                                 unsigned wanna_flags);
 MDBX_INTERNAL int __must_check_result tbl_create(MDBX_txn *txn, MDBX_cursor *mc, size_t slot, const MDBX_val *name,
                                                  unsigned db_flags);
+MDBX_INTERNAL int __must_check_result tbl_rebind(MDBX_txn *txn, size_t slot, unsigned db_flags);
 MDBX_INTERNAL int __must_check_result tbl_setup(const MDBX_env *env, volatile kvx_t *const kvx, const tree_t *const db);
 MDBX_INTERNAL int __must_check_result tbl_refresh(MDBX_txn *txn, size_t dbi);
 MDBX_INTERNAL int __must_check_result tbl_purge(MDBX_cursor *mc);
@@ -2482,7 +2527,7 @@ MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL size_t pgno_ceil2os_bytes(const MDBX_en
 MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL pgno_t pgno_ceil2os_pgno(const MDBX_env *env, size_t pgno);
 /* the 64-bit twin of pgno_ceil2os_bytes(): takes the page-count-by-pagesize
  * product in bytes and ceils it in 64 bits, for the size_t form would wrap
- * exactly the over-envelope products being checked (issue #636) */
+ * exactly the over-envelope products being checked (issue https://github.com/Mithril-mine/libmdbx-devel/issues/636) */
 MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL uint64_t pgno_ceil2os_bytes64(uint64_t bytes);
 
 MDBX_NOTHROW_PURE_FUNCTION static inline pgno_t largechunk_npages(const MDBX_env *env, size_t bytes) {
@@ -2558,10 +2603,10 @@ MDBX_NOTHROW_PURE_FUNCTION static inline size_t page_room(const page_t *mp) {
  * normal (non-MDBX_VALIDATION) paths against the region actually allocated
  * for the nested page (node_ds). Without it, crafted upper/lower values make
  * node_del()/cursor_put() underflow their memmove()/memcpy() lengths
- * (issues #57 and #176). The full O(n) contents check stays in page_check().
- * Call sites guard the call with !MDBX_DISABLE_VALIDATION so the check is
- * compiled away together with the rest of the validation in LMDB-benchmark
- * builds. */
+ * (issues https://github.com/Mithril-mine/libmdbx-devel/issues/57 and
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/176). The full O(n) contents check stays in page_check(). Call
+ * sites guard the call with !MDBX_DISABLE_VALIDATION so the check is compiled away together with the rest of the
+ * validation in LMDB-benchmark builds. */
 MDBX_NOTHROW_PURE_FUNCTION static inline bool subpage_geometry_ok(const page_t *sp, size_t limit) {
   return !(sp->upper < sp->lower || (sp->lower & 1) || PAGEHDRSZ + sp->upper > limit);
 }
@@ -2796,27 +2841,31 @@ MDBX_MAYBE_UNUSED static inline void osal_flush_incoherent_mmap(const void *addr
  *    У таких курсоров top >= 0, но flags < 0 (есть флажок z_hollow).
  *
  * установленный/pointed:
- *  - полностью инициализированный курсор с конкретной позицией с данными;
- *  - можно прочитать текущую строку, удалить её, либо выполнить
- *    относительное перемещение;
- *  - может иметь флажки z_after_delete, z_eof_hard и z_eof_soft;
- *  - наличие z_eof_soft означает что курсор перемещен за пределы данных,
- *    поэтому нелья прочитать текущие данные, либо удалить их.
+ *  - полностью инициализированный курсор с конкретной позицией;
+ *  - без z_eof_hard можно прочитать текущую строку, удалить её, либо
+ *    выполнить относительное перемещение;
+ *  - может иметь краевые флажки z_after_delete, z_inner_tail_deleted,
+ *    z_eof_soft, а также z_eof_hard;
+ *  - наличие z_eof_soft означает что курсор логически в конце данных
+ *    (mdbx_cursor_eof() вернет true), но текущая позиция остается
+ *    читаемой и CRUD-способной; непрочитаемой позицию делает только
+ *    z_eof_hard.
  *
  *    У таких курсоров top >= 0 и flags >= 0 (нет флажка z_hollow).
  *
  * наполненный данными/filled:
- *  - это установленный/pointed курсор без флагов z_eof_soft;
- *  - за курсором есть даные, возможны CRUD операции в текущей позиции.
+ *  - это установленный/pointed курсор без z_eof_hard — позиция читаема
+ *    и в ней возможны CRUD операции; класс включает z_eof_soft
+ *    (логический конец данных), z_after_delete и z_inner_tail_deleted;
  *
- *    У таких курсоров top >= 0 и (unsigned)flags < z_eof_soft.
+ *    У таких курсоров top >= 0 и (unsigned)flags < z_eof_hard.
  *
  * Изменения состояния.
  *
  *  - Сбрасывается состояние курсора посредством combo_state |= z_poor_mark,
  *    что равносильно top = -1 вместе с flags |= z_poor_mark;
  *  - При позиционировании курсора сначала устанавливается top, а flags
- *    только в самом конце при отсутстви ошибок.
+ *    только в самом конце при отсутствии ошибок.
  *  - Повторное позиционирование first/last может начинаться
  *    с установки/обнуления только top без сброса flags, что позволяет работать
  *    быстрому пути внутри tree_search().
@@ -2911,12 +2960,17 @@ enum cursor_state {
   z_inner_tail_deleted = 0x10,
 
   /* Курсор логически в конце данных, но физически на последней строке,
-     ki[top] == page_numkeys(pg[top]) - 1 и может читать данные в текущей позиции. */
+     ki[top] == page_numkeys(pg[top]) - 1 и может читать данные в текущей
+     позиции, пока не установлен также z_eof_hard (в парке после удаления
+     записи/ключа за позицией — их сочетание — чтение запрещено). */
   z_eof_soft = 0x20,
 
   /* Курсор логически за концом данных, поэтому следующий переход "назад"
      должен игнорироваться и/или приводить к установке на последнюю строку.
-     В текущем же состоянии нельзя делать CRUD операции. */
+     В текущем же состоянии нельзя делать CRUD операции — включая парки,
+     физически стоящие на последней записи (issue
+     https://github.com/Mithril-mine/libmdbx-devel/issues/691): GET_CURRENT
+     и put(MDBX_CURRENT) отвечают MDBX_NOTFOUND, del — MDBX_ENODATA. */
   z_eof_hard = 0x40,
 
   /* За курсором нет данных, логически его позиция не определена,
@@ -2997,17 +3051,64 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint8_t couple_state_
   return cursor_state_byte(&couple->outer) | cursor_state_byte(&couple->inner.cursor);
 }
 
-/* Сбрасывает z_eof_hard только когда курсор стоит на элементе; z_eof_soft
- * сохраняется — он документирует «логически в конце, но читаемо в текущей
- * позиции». Позиция за хвостом (ki == page_numkeys) обязана сохранить
- * z_eof_hard, иначе она читалась бы как заполненная и CRUD-операции уходили
- * бы за пределы данных. Курсор с маркером хвоста удалённых
- * мультизначений не очищается вовсе: иначе после отвергнутого NEXT_DUP
- * повторное удаление перестало бы быть no-op и удалило бы реальное значение
- *. */
+/* Точный гейт eof-soft парка (`E`): у внешнего курсора из краевых битов
+ * установлен только z_eof_soft, то есть пара наведена и читаема. Единая точка
+ * истины для мест отмены парка: cursor_step() и ветка MDBX_PREV_MULTIPLE
+ * в cursor_ops(). Сравнение ведётся по усечённому байту состояния — той же
+ * ширины, что и захват `state` в cursor_step(): в int16_t маска из-за
+ * z_hollow (-128) захватывала бы и биты 8-15, к байту состояния не
+ * относящиеся. Захват `state` в cursor_step() остается до отмены и не
+ * меняется: медленные ноги поворота ниже классифицируют то состояние, из
+ * которого ход начинался, — гейт лишь выравнивается с ним по ширине. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool is_eof_soft_park(const MDBX_cursor *mc) {
+  return ((uint8_t)mc->flags & (uint8_t)(z_after_delete | z_hollow | z_eof_hard | z_eof_soft)) == (uint8_t)z_eof_soft;
+}
+
+/* Внутренний курсор стоит на обычной наведённой позиции внутри своей страницы:
+ * не несёт маркер хвоста удалённых мультизначений (его снятие сломало бы
+ * легальный no-op повторного удаления) и не стоит за хвостом. Единый guard
+ * eof_hard_clear() и eof_soft_park_cancel() — одна точка истины вместо
+ * дословного дубля условия. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool inner_plain_positioned(const MDBX_cursor *mi) {
+  return !(mi->flags & z_inner_tail_deleted) && is_pointed(mi) && mi->ki[mi->top] < page_numkeys(mi->pg[mi->top]);
+}
+
+/* Даунгрейд внутреннего состояния перемещения у пары курсоров: снимает
+ * z_eof_hard, когда курсор стоит на элементе; z_eof_soft сохраняется — он
+ * документирует «логически в конце, но читаемо в текущей позиции». Вызывать
+ * ТОЛЬКО на неуспешных путях операций перемещения (после outer_next() и
+ * подобных, вернувших не-SUCCESS): на успешном пути be_filled() уже сбросил
+ * флаги, поэтому вызов был бы заведомым no-op, а его проверки — лишними
+ * ветвями на горячем пути; места вызова гейтятся `rc != MDBX_SUCCESS`.
+ *
+ * Смысл даунгрейда: z_eof_hard отражает внутреннее промежуточное состояние
+ * и не должен быть виден снаружи после next-op-ов — иначе последующая
+ * перебалансировка после удаления может пойти неправильно; при этом
+ * z_eof_soft сохраняет документированное поведение «mdbx_cursor_eof()
+ * возвращает true, но текущая позиция читаема».
+ *
+ * Оба курсора оцениваются под одним условием внешнего «стоит на элементе»:
+ *  - poor-внешний всегда парируется с poor-внутренним (be_poor() сбрасывает
+ *    пару вместе), поэтому отдельная оценка внутреннего в этом случае не
+ *    нужна;
+ *  - внешний за хвостом (ki == page_numkeys) обязан сохранить z_eof_hard —
+ *    иначе он читался бы как заполненный и CRUD-операции уходили бы за
+ *    пределы данных; внутренний в таких состояниях либо сброшен, либо несёт
+ *    маркер хвоста удалённых мультизначений (повторное удаление — легальный
+ *    no-op) либо собственный past-tail, чьи guard'ы и так пропускают
+ *    даунгрейд. Маркер назначается только внутренним курсорам (cursor-mut.c),
+ *    поэтому для внешнего такой проверки нет;
+ *  - poor-состояние несёт z_eof_hard внутри z_poor_mark — его снятие
+ *    нарушало бы кодировку сброса одной записью и ответ mdbx_cursor_eof(). */
 MDBX_MAYBE_UNUSED static inline void eof_hard_clear(MDBX_cursor *mc) {
-  if (!(mc->flags & z_inner_tail_deleted) && is_pointed(mc) && mc->ki[mc->top] < page_numkeys(mc->pg[mc->top]))
+  cASSERT0(mc, !is_inner(mc));
+  if (is_pointed(mc) && mc->ki[mc->top] < page_numkeys(mc->pg[mc->top])) {
     mc->flags &= ~z_eof_hard;
+    MDBX_cursor *const mi = &container_of(mc, cursor_couple_t, outer)->inner.cursor;
+    cASSERT0(mc, is_inner(mi));
+    if (inner_plain_positioned(mi))
+      mi->flags &= ~z_eof_hard;
+  }
 }
 
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool inner_filled(const MDBX_cursor *mc) {
@@ -3080,6 +3181,48 @@ MDBX_MAYBE_UNUSED static inline void be_filled(MDBX_cursor *mc) {
   cASSERT0(mc, inner == is_inner(mc));
 }
 
+/* Отмена читаемого eof-soft парка (`E`): курсор остается на той же записи, где
+ * стоял, читаемым, но без метки конца данных - состояние `R`. Вызывается до
+ * попытки любого хода назад из парка (cursor_step(), в том числе PREV_DUP без
+ * попытки хода) и перед шагом внутреннего курсора в ветке MDBX_PREV_MULTIPLE
+ * в cursor_ops() - каким бы ни был ожидаемый ответ: при успехе be_filled()
+ * на новом месте и так сбросил бы те же биты, при промахе обещание
+ * mdbx_cursor_eof() ("a data is available") должно восстановиться - уцелевший
+ * z_eof_soft иначе отправлял бы следующий NEXT в ранний возврат конца данных,
+ * хотя следующий элемент существует (issue
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/967). Строка `E` таблицы
+ * операций и правило «любой ход назад из парка снимает его при любом ответе» -
+ * docs/engineering/cursor-mechanics.md, лемма eof-soft-park-backward-miss-cancels
+ * docs/engineering/libmdbx-invariants.md. Контур зеркалит eof_hard_clear():
+ * внутренний курсор не трогается вне обычной наведённой позиции
+ * (inner_plain_positioned()) и не трогается вовсе, когда его нет:
+ * has_inner(mc) отсекает курсоры без subcur - у такой пары inner не
+ * слинкован (couple_init() линкует его только при наличии вложенного
+ * дерева), а у служебного стекового клона такой пары (например, end-клон
+ * с null-аргументом mdbx_cursor_delete_range()) inner-часть вовсе
+ * неинициализирована, касание её - UB (ассерт в проверочной сборке,
+ * дикий доступ в release). be_filled(внешний) безопасен
+ * без guard-а: в `E` внешний наведён и внутри страницы при любом
+ * происхождении байта, а Xb/Xv/D отсечены точным сравнением
+ * is_eof_soft_park(). Происхождения байта `E` —
+ * не только даунгрейд с guard-ом после промаха вперёд (парк
+ * cursor_sibling_right() `z_eof_soft|z_eof_hard`, у которого
+ * eof_hard_clear() снимает `z_eof_hard`): тот же байт напрямую оставляет
+ * нога eof в cursor_bring() на последней записи (`!tend2first`) —
+ * `MDBX_LAST` на plain-узле и put(APPEND) с равным ключом через
+ * outer_last() (@anchor:cursor-put-append-equal-update-inplace). Гейт
+ * байтовый, поэтому отменяет парк у всех этих происхождений. */
+MDBX_MAYBE_UNUSED static inline void eof_soft_park_cancel(MDBX_cursor *mc) {
+  cASSERT0(mc, !is_inner(mc));
+  be_filled(mc);
+  if (has_inner(mc)) {
+    MDBX_cursor *const mi = &container_of(mc, cursor_couple_t, outer)->inner.cursor;
+    cASSERT0(mc, is_inner(mi));
+    if (inner_plain_positioned(mi))
+      be_filled(mi);
+  }
+}
+
 MDBX_MAYBE_UNUSED static inline bool is_related_include(const MDBX_cursor *base, const MDBX_cursor *scan) {
   cASSERT0(base, base->top >= 0);
   return base->top <= scan->top;
@@ -3111,6 +3254,41 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline size_t cursor_dbi(con
   size_t dbi = mc->dbi_state - mc->txn->dbi_state;
   cASSERT0(mc, dbi < mc->txn->env->n_dbi);
   return dbi;
+}
+
+/* dbi-номер из clc-указателя: единственный доступный способ для «утонувшего» курсора
+ * (cursor_drowned()), чей dbi_state указывает мимо env->n_dbi и для которого cursor_dbi()
+ * выполняет assert - так считает mdbx_cursor_renew(), так же отцепляют
+ * mdbx_cursor_unbind()/mdbx_cursor_close2(). env берётся из переданной транзакции: у
+ * mdbx_cursor_renew() это её аргумент, ибо курсор может быть и без транзакции. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline size_t cursor_dbi_from_clc(const MDBX_cursor *mc,
+                                                                                      const MDBX_txn *txn) {
+  return (size_t)((kvx_t *)mc->clc - txn->env->kvs);
+}
+
+/* «Утонувший» курсор: его dbi-слот освобождён на уровне env, отчего dbi_state указывает
+ * мимо mc->txn->dbi_state + env->n_dbi. Метку слота пишут сайты (src/dbi.c): dbi_update()
+ * при коммите чужой транзакции после mdbx_drop(dbi, del=true), и dbi_close_locked() - из
+ * mdbx_dbi_close() и из mdbx_drop(dbi, del=true) для fresh-хендла (обе через
+ * dbi_close_release()), а также из bail-out ветки dbi_open_locked(), которая
+ * закрывает только слот, заявленный этим вызовом (gone чужой слот не закрывает); все - без
+ * какого-либо коммита читающей транзакции; все очищают env->dbs_flags[dbi] и сдвигают
+ * последовательность, а env->n_dbi за освобождённый слот уменьшает фактически лишь
+ * освобождение верхнего именованного слота: dbi_update() пропускает хендл, который
+ * находит неизменным, и не трогает безымянный слот, dbi_close_locked() для безымянного
+ * слота ничего не делает, а цикл усечения идёт по концевым «дырам» и может остановиться
+ * ниже освобождённого слота. Предикат отвечает о настоящем env->n_dbi: пока хендл лежит
+ * за текущим пространством хендлов env - курсор «утонул», занявший слот обратно возвращает
+ * хендл внутрь и распознавание заканчивается. Вычисляется только за воротами живой сигнатуры
+ * (cursor_check() и mdbx_cursor_dbi(), а также воротами активной вложенной транзакции в
+ * mdbx_cursor_unbind(), @anchor: api-cursor-unbind-drowned-baddbi), а живой курсор всегда
+ * получает dbi_state при couple_init() и лишается его лишь cursor_drown() - вместе со сменой
+ * сигнатуры и mc->txn, т.е. мимо ворот. Для утонувшего курсора cursor_dbi() выполняет assert,
+ * поэтому он распознаётся этим предикатом: cursor_check() и mdbx_cursor_unbind() отвечают
+ * MDBX_BAD_DBI, mdbx_cursor_dbi() - UINT_MAX, перепривязка к валидному хендлу разрешена - до
+ * любого доступа по dbi-номеру - см. cursor_check(), @anchor: cursor-check-drowned-baddbi. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool cursor_drowned(const MDBX_cursor *mc) {
+  return mc->dbi_state >= mc->txn->dbi_state + mc->txn->env->n_dbi;
 }
 
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool cursor_dbi_changed(const MDBX_cursor *mc) {
@@ -3237,6 +3415,10 @@ MDBX_INTERNAL int __must_check_result cursor_sibling_right(MDBX_cursor *mc);
 
 typedef struct cursor_set_result {
   int err;
+  /* The exact-match flag of the underlying search. For MDBX_GET_BOTH_RANGE on a single-value key it
+   * stays true even when a lesser sought value is answered by that single value; on a multi-value key
+   * it carries the inner seek's exact-value answer. For the both-family operations no caller reads
+   * .exact, only .err. */
   bool exact;
 } csr_t;
 
@@ -3699,7 +3881,10 @@ MDBX_INTERNAL int defrag_init(dfc_t *dfc, MDBX_txn *txn, size_t defrag_atleast_p
                               size_t limit_spend_wallclock_16dot16, intptr_t preferred_move_batch_size);
 MDBX_INTERNAL void defrag_destroy(dfc_t *dfc);
 MDBX_INTERNAL int defrag_cycle(dfc_t *dfc);
-MDBX_INTERNAL void defrag_milestone(dfc_t *dfc);
+MDBX_INTERNAL void defrag_milestone(dfc_t *dfc, uint64_t now_cache);
+/* The limits' evaluation: called by the static defrag_progress() at every checkpoint and once at the walk's exit,
+ * where the notification and the report share the exit's clock read. */
+MDBX_INTERNAL void defrag_name_limits(dfc_t *dfc, uint64_t now_cache);
 
 MDBX_MAYBE_UNUSED static inline bool defrag_discontinued(const dfc_t *dfc) {
   return dfc->stopping_reasons >= MDBX_defrag_discontinued;
@@ -3714,13 +3899,85 @@ MDBX_INTERNAL uint64_t defrag_result(dfc_t *dfc, MDBX_defrag_result_t *out, uint
 
 MDBX_INTERNAL int lck_setup(MDBX_env *env, mdbx_mode_t mode);
 #if MDBX_LOCKING > MDBX_LOCKING_SYSV
-MDBX_INTERNAL int lck_ipclock_stubinit(osal_ipclock_t *ipc);
+MDBX_INTERNAL int lck_ipclock_stubinit(MDBX_env *env, osal_ipclock_t *ipc);
 MDBX_INTERNAL int lck_ipclock_destroy(osal_ipclock_t *ipc);
 #endif /* MDBX_LOCKING > MDBX_LOCKING_SYSV */
+
+#if !IS_WINDOWS
+/* The interprocess-mutex (ipclock) interface of the POSIX locking flavors:
+ * the flavor-specific arms of osal_ipclock_lock()/osal_ipclock_unlock()/
+ * osal_ipclock_failed() live either in src/lck-posix.c (SYSV,
+ * POSIX-1988/2001/2008) or in src/lck-futex.c (MDBX_LOCKING_FUTEX), while
+ * the outcome funnels below - the probe sites, the fork-swallow and the
+ * dead-owner recovery - are the same for every flavor. */
+MDBX_INTERNAL int osal_ipclock_lock(MDBX_env *env, osal_ipclock_t *ipc, bool dont_wait);
+MDBX_INTERNAL int osal_ipclock_unlock(MDBX_env *env, osal_ipclock_t *ipc);
+MDBX_INTERNAL int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, int err);
+
+#if MDBX_LOCKING == MDBX_LOCKING_SYSV || MDBX_LOCKING == MDBX_LOCKING_POSIX2008 || MDBX_LOCKING == MDBX_LOCKING_FUTEX
+MDBX_INTERNAL int lck_ipclock_ownerdead_hosed(MDBX_env *env, const osal_ipclock_t *ipc);
+#endif /* SYSV || POSIX2008 || FUTEX */
+
+#if MDBX_LOCKING == MDBX_LOCKING_SYSV || MDBX_LOCKING == MDBX_LOCKING_FUTEX
+MDBX_INTERNAL int lck_ipclock_ownerdead_recover(MDBX_env *env, osal_ipclock_t *ipc);
+#endif /* SYSV || FUTEX */
+
+#if MDBX_LOCKING == MDBX_LOCKING_FUTEX
+MDBX_INTERNAL void lck_futex_afterfork(void);
+#else
+#define lck_futex_afterfork() ((void)0)
+#endif /* MDBX_LOCKING == MDBX_LOCKING_FUTEX */
+
+static inline int lck_ipclock_lock_finish(MDBX_env *env, osal_ipclock_t *ipc, int rc) {
+  if (unlikely(rc != MDBX_SUCCESS && rc != MDBX_BUSY))
+    rc = osal_ipclock_failed(env, ipc, rc);
+  /* The call-time outcome of the lock attempt, for the ordering evidence:
+   * 0 = acquired, MDBX_RESULT_TRUE = acquired with the dead-owner recovery,
+   * MDBX_BUSY = the try-lock found it busy or the flavor gave up recoverably
+   * (the FUTEX flavor after repeated failures of its probe or wait, a
+   * blocking acquisition too), otherwise the error code. */
+  MPROBE_WATCH(ipclock_lock_result, rc);
+  return rc;
+}
+
+MDBX_INTERNAL int lck_init_flavor(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag);
+
+static inline int lck_ipclock_unlock_finish(MDBX_env *env, const int err) {
+  int rc = err;
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    const mdbx_pid_t current_pid = osal_getpid();
+    if (current_pid != env->pid) {
+      rc = MDBX_SUCCESS /* a forked child: the lock belongs to the parent */;
+      /* The swallowed failure of a forked child's unlock: the value is the
+       * raw error code, most often the EPERM. */
+      MPROBE_WATCH(ipclock_unlock_forkswallow, err);
+    }
+    if (current_pid == env->pid || LOG_ENABLED(MDBX_LOG_NOTICE))
+      debug_log((current_pid == env->pid) ? MDBX_LOG_FATAL : MDBX_LOG_NOTICE, "ipc-unlock()", __LINE__,
+                "failed: env %p, lck-%s %p, err %d\n", __Wpedantic_format_voidptr(env),
+                (env->lck == env->lck_mmap.lck) ? "mmap" : "stub", __Wpedantic_format_voidptr(env->lck), err);
+  }
+  /* The caller-visible outcome, evaluated on every path and thus before any
+   * failure-to-panic conversion at the call sites: 0 = unlocked, otherwise
+   * the error code. */
+  MPROBE_WATCH(ipclock_unlock_result, rc);
+  return rc;
+}
+#endif /* !IS_WINDOWS */
 
 MDBX_INTERNAL int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag);
 
 MDBX_INTERNAL int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_pid_t current_pid);
+
+MDBX_INTERNAL int lck_sibling_restore(MDBX_env *sibling);
+
+MDBX_INTERNAL void lck_closefile_restoring_sibling(MDBX_env *key_holder, mdbx_filehandle_t fd);
+
+MDBX_INTERNAL bool lck_classic_locks(void);
+
+MDBX_INTERNAL bool lck_classic_chosen(void);
+
+MDBX_INTERNAL bool lck_inprocess_sibling(const MDBX_env *key_holder);
 
 MDBX_INTERNAL int lck_seize(MDBX_env *env);
 
@@ -3851,10 +4108,35 @@ MDBX_NOTHROW_PURE_FUNCTION static inline txnid_t constmeta_txnid(const meta_t *m
   return likely(a == b) ? a : 0;
 }
 
-static inline void meta_update_begin(const MDBX_env *env, meta_t *meta, txnid_t txnid) {
-  eASSERT0(env, meta >= METAPAGE(env, 0) && meta < METAPAGE_END(env));
-  eASSERT0(env, unaligned_peek_u64(4, meta->txnid_a) < txnid && unaligned_peek_u64(4, meta->txnid_b) < txnid);
-  (void)env;
+/* The L6 protocol's stores (the lemma L6 of docs/engineering/libmdbx-invariants.md), shared by the
+ * main-mapping leg (MDBX_WRITEMAP, meta_update_begin/-end) and the alias leg (meta_alias_update_begin/-end):
+ * erase the identity, then the release-store of the new one.
+ *
+ * Failure model: these stores cannot fail - they are plain memory writes through a live mapping or
+ * alias view, with no error return at all. Every fallible step of the meta commit sits around this
+ * block: the durability pwrite through fd4meta and the meta-sync that follow it, and the reader-side
+ * visibility needs no fallback either - a reader samples the pair through meta_snap()'s double-read
+ * with mo_AcquireRelease (src/meta.c), which pairs with exactly these release-stores of txnid_a and
+ * txnid_b: an intermediate state (a zeroed half-pair) samples as invalid and is never selected, the
+ * same contract the WRITEMAP leg has relied on. Hence no additional fence is required here: the
+ * alias leg runs literally the same stores as the WRITEMAP leg, and the only fence of the protocol
+ * is the producer fence the caller takes before the durability write. */
+/* Erases the identity (both halves of the pair, the same ENABLE_UBSAN-aware form as the other
+ * L6 stores): the undo's starting point, where the current identity may be NEWER than the
+ * restored one and the begin-shape's ordering asserts would not hold. */
+static inline void meta_update_erase_stores(meta_t *meta) {
+#if (defined(__amd64__) || defined(__e2k__)) && !defined(ENABLE_UBSAN) && MDBX_UNALIGNED_OK >= 8
+  atomic_store64((mdbx_atomic_uint64_t *)&meta->txnid_b, 0, mo_AcquireRelease);
+  atomic_store64((mdbx_atomic_uint64_t *)&meta->txnid_a, 0, mo_AcquireRelease);
+#else
+  atomic_store32(&meta->txnid_b[__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__], 0, mo_AcquireRelease);
+  atomic_store32(&meta->txnid_b[__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__], 0, mo_AcquireRelease);
+  atomic_store32(&meta->txnid_a[__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__], 0, mo_AcquireRelease);
+  atomic_store32(&meta->txnid_a[__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__], 0, mo_AcquireRelease);
+#endif
+}
+
+static inline void meta_update_begin_stores(meta_t *meta, txnid_t txnid) {
 #if (defined(__amd64__) || defined(__e2k__)) && !defined(ENABLE_UBSAN) && MDBX_UNALIGNED_OK >= 8
   atomic_store64((mdbx_atomic_uint64_t *)&meta->txnid_b, 0, mo_AcquireRelease);
   atomic_store64((mdbx_atomic_uint64_t *)&meta->txnid_a, txnid, mo_AcquireRelease);
@@ -3866,19 +4148,122 @@ static inline void meta_update_begin(const MDBX_env *env, meta_t *meta, txnid_t 
 #endif
 }
 
-static inline void meta_update_end(const MDBX_env *env, meta_t *meta, txnid_t txnid) {
+static inline void meta_update_begin(const MDBX_env *env, meta_t *meta, txnid_t txnid) {
   eASSERT0(env, meta >= METAPAGE(env, 0) && meta < METAPAGE_END(env));
-  eASSERT0(env, unaligned_peek_u64(4, meta->txnid_a) == txnid);
-  eASSERT0(env, unaligned_peek_u64(4, meta->txnid_b) < txnid);
+  eASSERT0(env, unaligned_peek_u64(4, meta->txnid_a) < txnid && unaligned_peek_u64(4, meta->txnid_b) < txnid);
   (void)env;
-  jitter4testing(true);
-  memcpy(&meta->bootid, &globals.bootid, 16);
+  meta_update_begin_stores(meta, txnid);
+}
+
+/* The release-store of the identity, split from meta_update_end_stores() for the undo: there
+ * the bootid of the saved image is restored, not the current process's one stamped. */
+static inline void meta_update_commit_stores(meta_t *meta, txnid_t txnid) {
 #if (defined(__amd64__) || defined(__e2k__)) && !defined(ENABLE_UBSAN) && MDBX_UNALIGNED_OK >= 8
   atomic_store64((mdbx_atomic_uint64_t *)&meta->txnid_b, txnid, mo_AcquireRelease);
 #else
   atomic_store32(&meta->txnid_b[__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__], (uint32_t)txnid, mo_AcquireRelease);
   atomic_store32(&meta->txnid_b[__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__], (uint32_t)(txnid >> 32), mo_AcquireRelease);
 #endif
+}
+
+static inline void meta_update_end_stores(meta_t *meta, txnid_t txnid) {
+  jitter4testing(true);
+  memcpy(&meta->bootid, &globals.bootid, 16);
+  meta_update_commit_stores(meta, txnid);
+}
+
+static inline void meta_update_end(const MDBX_env *env, meta_t *meta, txnid_t txnid) {
+  eASSERT0(env, meta >= METAPAGE(env, 0) && meta < METAPAGE_END(env));
+  eASSERT0(env, unaligned_peek_u64(4, meta->txnid_a) == txnid);
+  eASSERT0(env, unaligned_peek_u64(4, meta->txnid_b) < txnid);
+  (void)env;
+  meta_update_end_stores(meta, txnid);
+}
+
+/*----------------------------------------------------------------------------*/
+/* The read-write alias of the meta-pages region (the lemma meta-rw-alias of
+ * docs/engineering/libmdbx-invariants.md): created under the MDBX_META_RW_ALIAS build option
+ * for a writable non-WRITEMAP environment, it carries the commit's direct stores, while the
+ * readers keep consuming the main mapping. Without the option (the default) no alias exists
+ * and the commit runs the two-write pwrite() protocol of the master. */
+
+/* The presence predicate: the non-zero scrambled reference is the live-alias sentinel (the
+ * zero is the "no alias" value, see meta_rw_alias_ref_set()). The commit protocol of
+ * dxb_sync_locked() and the resize detach/reattach gates branch on it, never on the
+ * MDBX_META_RW_ALIAS option directly: the option-off build runs the pwrite() protocol,
+ * while read-only and WRITEMAP environments never commit metas through this path, and the
+ * alias-related helpers are inert by this zero on their own. */
+MDBX_MAYBE_UNUSED static inline bool meta_rw_alias_present(const MDBX_env *env) { return env->meta_rw.scrambled != 0; }
+
+/* The alias view's length: the NUM_METAS meta pages rounded to the OS allocation granularity
+ * (the platform where a view occupies whole granularity slots requires it, the others are
+ * unaffected - the alias is file-backed and no access ever goes beyond the meta region). */
+MDBX_MAYBE_UNUSED static inline size_t meta_rw_alias_bytes(const MDBX_env *env) {
+  return ceil_powerof2((size_t)NUM_METAS << env->ps2ln, globals.sys_allocation_granularity);
+}
+
+/* The symmetric XOR-scramble of the alias's base address: the encode (storing the reference)
+ * and the decode (using it) are this one operation. */
+MDBX_MAYBE_UNUSED static inline uintptr_t meta_rw_scramble(const MDBX_env *env, const uintptr_t address) {
+  return address ^ env->meta_rw.secret;
+}
+
+/* Stores the scrambled reference of the live alias. The zero value of meta_rw.scrambled is
+ * the "no alias" sentinel, so the collision of the minted secret with the base (the mint is
+ * already non-zero, see meta_rw_secret_mint()) is resolved by a deterministic one-bit flip
+ * of the secret: no fresh OS entropy is taken here, for the osal_guid() call leaves mapped
+ * regions behind and must run before the main mmap (see meta_rw_secret_mint()). */
+MDBX_MAYBE_UNUSED static inline void meta_rw_alias_ref_set(MDBX_env *env, const void *base) {
+  env->meta_rw.scrambled = meta_rw_scramble(env, (uintptr_t)base);
+  if (unlikely(env->meta_rw.scrambled == 0)) {
+    env->meta_rw.secret ^= 1;
+    env->meta_rw.scrambled = meta_rw_scramble(env, (uintptr_t)base);
+  }
+  eASSERT0(env, env->meta_rw.scrambled != 0);
+}
+
+/* The immutable header fields, which the L6 protocol's stores never carry: the stamp, the
+ * reserved trio and the dxbid. The commit copies them in the begin phase (the meta is
+ * unselectable from the erase onward), the undo restores them with the rest of the saved
+ * image - so the alias's view always holds the complete image, and the idempotent durability
+ * pwrite carries no correction, only the write parity. */
+static inline void meta_alias_header_stores(meta_t *alias, const meta_t *image) {
+  memcpy(alias->magic_and_version, image->magic_and_version, sizeof(alias->magic_and_version));
+  alias->reserve16 = image->reserve16;
+  alias->validator_id = image->validator_id;
+  alias->extra_pagehdr = image->extra_pagehdr;
+  alias->dxbid = image->dxbid;
+}
+
+/* Decodes the XOR-scrambled base of the alias and translates `main_ptr` (a pointer into the
+ * main mapping's meta-pages region) into the alias. The decoded pointer exists only as a LOCAL
+ * of the caller - no direct pointer to the alias is ever stored. */
+MDBX_MAYBE_UNUSED static inline meta_t *meta_rw_alias(const MDBX_env *env, const void *main_ptr) {
+  meta_t *const alias = (meta_t *)meta_rw_scramble(env, env->meta_rw.scrambled);
+  const size_t offset = (size_t)ptr_dist(main_ptr, env->dxb_mmap.base);
+  eASSERT0(env, alias != nullptr && env->dxb_mmap.base != nullptr && env->meta_rw.scrambled != 0);
+  eASSERT0(env, offset < env->meta_rw.length);
+  return (meta_t *)ptr_disp(alias, offset);
+}
+
+/* The range assert for an already-decoded alias pointer. */
+MDBX_MAYBE_UNUSED static inline void meta_rw_alias_assert(const MDBX_env *env, const void *alias_ptr) {
+  const meta_t *const alias = (const meta_t *)meta_rw_scramble(env, env->meta_rw.scrambled);
+  const ptrdiff_t offset = ptr_dist(alias_ptr, alias);
+  eASSERT0(env, env->meta_rw.scrambled != 0 && offset >= 0 && (size_t)offset < env->meta_rw.length);
+}
+
+static inline void meta_alias_update_begin(const MDBX_env *env, meta_t *alias, txnid_t txnid) {
+  meta_rw_alias_assert(env, alias);
+  eASSERT0(env, unaligned_peek_u64(4, alias->txnid_a) < txnid && unaligned_peek_u64(4, alias->txnid_b) < txnid);
+  meta_update_begin_stores(alias, txnid);
+}
+
+static inline void meta_alias_update_end(const MDBX_env *env, meta_t *alias, txnid_t txnid) {
+  meta_rw_alias_assert(env, alias);
+  eASSERT0(env, unaligned_peek_u64(4, alias->txnid_a) == txnid);
+  eASSERT0(env, unaligned_peek_u64(4, alias->txnid_b) < txnid);
+  meta_update_end_stores(alias, txnid);
 }
 
 static inline void meta_set_txnid(const MDBX_env *env, meta_t *meta, const txnid_t txnid) {
@@ -4169,6 +4554,23 @@ MDBX_INTERNAL void rthc_unlock(void);
  * in rthc.c for the refusal semantics. Must be called with rthc_lock() held. */
 MDBX_INTERNAL int rthc_neighbor_check(MDBX_env *env, MDBX_env **out_neighbor);
 
+/* The in-process sibling search by the file identities of the lck-files: the
+ * neighbor that still uses the same lck-file as the given env, or nullptr.
+ * Must be called with rthc_lock() held, with the env's lck-fileid set. */
+MDBX_INTERNAL MDBX_env *rthc_sibling_find(const MDBX_env *const env);
+
+/* The in-process sibling search by the file identity of the data (dxb) file,
+ * as an iterator: the next neighbor registered on the same dxb-file as the
+ * given env, or nullptr when there is no more of them; `after == nullptr`
+ * starts the scan, otherwise the neighbor following the given one is
+ * returned. Unlike the lck-keyed search above it also reaches the neighbors
+ * without a published lck descriptor - a without-lck environment has no lck
+ * identity at all, a still-opening one has not published its descriptor yet -
+ * whose classic (non-OFD) locks of that very file are what a close of any
+ * descriptor of it drops. Must be called with rthc_lock() held, with the
+ * env's dxb-fileid set. */
+MDBX_INTERNAL MDBX_env *rthc_sibling_find_by_dxb(const MDBX_env *const env, const MDBX_env *const after);
+
 MDBX_INTERNAL int rthc_register(MDBX_env *const env);
 MDBX_INTERNAL int rthc_remove(MDBX_env *const env);
 
@@ -4215,11 +4617,10 @@ typedef enum walk_options {
   dont_check_keys_ordering = 1,
   dont_walk_GC = 2,
   dont_walk_MAIN = 4,
-  /* Disable the issue-#82 revisit/cycle guard: the walk then allows re-entering
-   * a page more than once (a reconverging DAG or a cycle) and is bounded only
-   * by the depth of a single path. This is for the `chk` machinery, which has
-   * its own loop detection and intentionally inspects such trees to report or
-   * recover them instead of failing with MDBX_CORRUPTED at the first cycle. */
+  /* Disable the revisit/cycle guard of https://github.com/Mithril-mine/libmdbx-devel/issues/82: the walk then allows
+   * re-entering a page more than once (a reconverging DAG or a cycle) and is bounded only by the depth of a single
+   * path. This is for the `chk` machinery, which has its own loop detection and intentionally inspects such trees to
+   * report or recover them instead of failing with MDBX_CORRUPTED at the first cycle. */
   dont_check_revisit = 8
 } walk_options_t;
 
@@ -4923,6 +5324,23 @@ extern LARGE_INTEGER performance_frequency;
 /* Map a result from an NTAPI call to WIN32 error code. */
 MDBX_INTERNAL int osal_ntstatus2errcode(NTSTATUS status);
 
+/* NtFlushBuffersFileEx() and its Flags values are delivered by the WDK's <ntifs.h>
+ * only, not by the user-mode headers: the values are from the WDK header (wdm/ntifs,
+ * see MS Learn "NtFlushBuffersFileEx" and the phnt ntioapi.h). The granular flush
+ * levels of osal_fsync() correspond to them (see its comment). */
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(status) (((NTSTATUS)(status)) >= 0)
+#endif /* NT_SUCCESS */
+#ifndef FLUSH_FLAGS_FILE_DATA_ONLY
+#define FLUSH_FLAGS_FILE_DATA_ONLY 0x00000001 /* NTDDI_WIN8, not ReFS */
+#endif                                        /* FLUSH_FLAGS_FILE_DATA_ONLY */
+#ifndef FLUSH_FLAGS_NO_SYNC
+#define FLUSH_FLAGS_NO_SYNC 0x00000002 /* NTDDI_WIN8, not ReFS */
+#endif                                 /* FLUSH_FLAGS_NO_SYNC */
+#ifndef FLUSH_FLAGS_FILE_DATA_SYNC_ONLY
+#define FLUSH_FLAGS_FILE_DATA_SYNC_ONLY 0x00000004 /* NTDDI_REDSTONE1, NTFS only */
+#endif                                             /* FLUSH_FLAGS_FILE_DATA_SYNC_ONLY */
+
 __cold static uint64_t windows_systemtime_ms() {
   FILETIME ft;
   GetSystemTimeAsFileTime(&ft);
@@ -5415,9 +5833,70 @@ int osal_dxb_write_stubv(const MDBX_env *env, struct iovec *iov, size_t sgvcnt, 
   return osal_pwritev(env->lazy_fd, iov, sgvcnt, offset);
 }
 
-int osal_fsync(mdbx_filehandle_t fd, enum osal_syncmode_bits mode_bits) {
-  if ((mode_bits & (MDBX_SYNC_DATA | MDBX_SYNC_IODQ)) && !FlushFileBuffers(fd))
-    return (int)GetLastError();
+/* The single flush primitive behind both osal_fsync() and osal_msync(), with
+ * the granularity riding the existing `enum osal_syncmode_bits` whose levels
+ * correspond to what NtFlushBuffersFileEx() can serve: a metadata writeback
+ * rides the MDBX_SYNC_SIZE bit, the I/O-queues/storage-cache sync rides the
+ * MDBX_SYNC_IODQ bit - therefore
+ *   - MDBX_SYNC_DATA                    => FLUSH_FLAGS_FILE_DATA_ONLY,
+ *   - MDBX_SYNC_DATA | MDBX_SYNC_SIZE   => FLUSH_FLAGS_NO_SYNC,
+ *   - MDBX_SYNC_DATA | MDBX_SYNC_IODQ   => FLUSH_FLAGS_FILE_DATA_SYNC_ONLY,
+ *   - MDBX_SYNC_DATA | SIZE | IODQ      => FlushFileBuffers().
+ * The engine computes the bits rationally, in the ascending order, and pays
+ * for the file size changes itself by adding the MDBX_SYNC_SIZE bit when the
+ * size changed and the file metadata must be written (dxb_sync_locked() and
+ * the copy path); MDBX_SYNC_IODQ never comes alone and MDBX_SYNC_SIZE never
+ * without MDBX_SYNC_DATA.
+ *
+ * Requests that need both the metadata and the sync (SIZE with IODQ) are the
+ * full flush, as well as every request when NtFlushBuffersFileEx() is not
+ * available (Windows 7 and older, Wine) - the FlushFileBuffers() leg is the
+ * single place with a direct FlushFileBuffers() call in the codebase. For a
+ * granular request any failure of NtFlushBuffersFileEx() falls back to that
+ * same leg: which file systems (ReFS and others non-NTFS) reject which Flags
+ * values with which NTSTATUS is undocumented, so the full flush's outcome is
+ * returned through the existing conversion, nothing swallowed.
+ *
+ * TODO: the per-call retry of a rejected Flags value wastes one syscall on
+ * the volumes/filesystems that reject it (ReFS, non-NTFS) for every granular
+ * request. The move to the internal APIs with indirect calls through
+ * dispatch tables will latch the per-volume capability - see
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/1004
+ */
+/* @anchor: windows-msync-fsync-granularity */
+int osal_fsync(mdbx_filehandle_t fd, const enum osal_syncmode_bits mode_bits) {
+  if (mode_bits >= MDBX_SYNC_DATA) {
+    if (likely(imports.NtFlushBuffersFileEx && mode_bits < (MDBX_SYNC_DATA | MDBX_SYNC_SIZE | MDBX_SYNC_IODQ))) {
+      ULONG flush_flags = 0;
+      if (mode_bits & MDBX_SYNC_IODQ) {
+        flush_flags = FLUSH_FLAGS_FILE_DATA_SYNC_ONLY;
+        MPROBE_COLLECT(msync_fsync_data_sync_only, flush_flags);
+      } else if (mode_bits & MDBX_SYNC_SIZE) {
+        flush_flags = FLUSH_FLAGS_NO_SYNC;
+        MPROBE_COLLECT(msync_fsync_no_sync, flush_flags);
+      } else {
+        flush_flags = FLUSH_FLAGS_FILE_DATA_ONLY;
+        MPROBE_COLLECT(msync_fsync_data_only, flush_flags);
+      }
+
+      IO_STATUS_BLOCK iosb;
+      NTSTATUS status = imports.NtFlushBuffersFileEx(fd, flush_flags, nullptr, 0, &iosb);
+      /* The fault site allows tests to fail the granular attempt deterministically. */
+      MPROBE_FAULT(msync_fsync_ntflush_err, status);
+      if (NT_SUCCESS(status))
+        return MDBX_SUCCESS;
+      /* Anything but success falls back to the full flush: which systems reject
+       * the Flags with which status is undocumented, so the outcome is the full
+       * flush's own - returned below through the existing conversion. */
+    }
+
+    /* The FlushFileBuffers() leg: the full flush for the SIZE-with-IODQ requests,
+     * the only serving primitive when NtFlushBuffersFileEx() is unavailable, and
+     * the fallback for a rejected granular attempt. */
+    MPROBE_COLLECT(msync_fsync_full, 0);
+    if (!FlushFileBuffers(fd))
+      return (int)GetLastError();
+  }
   return MDBX_SUCCESS;
 }
 
@@ -5732,6 +6211,12 @@ void windows_import(void) {
       MDBX_IMPORT(hNtdll, NtFsControlFile);
       MDBX_IMPORT(hNtdll, NtExtendSection);
       ENSURE(imports.NtExtendSection);
+      /* The granular flush of osal_fsync(): the absence is a supported state
+       * (Windows 7 and older), osal_fsync() then takes the FlushFileBuffers()
+       * leg for every request - so no ENSURE here, unlike the section extension
+       * above. Skipped under Wine for the same reason as the rest of the ntdll
+       * imports. */
+      MDBX_IMPORT(hNtdll, NtFlushBuffersFileEx);
     }
   }
 
@@ -5816,6 +6301,19 @@ void osal_dtor(void) {}
 #define ior_WriteFile_flag 1
 #define OSAL_IOV_MAX (4096 / sizeof(ior_sgv_element))
 
+/* FILE_SEGMENT_ELEMENT is an 8-byte union, but its Buffer member is PVOID64:
+ * a plain 4-byte void* under mingw-32. WriteFileGather() reads the whole
+ * element, so an assignment to Buffer leaves the upper half carrying stale
+ * bytes (e.g. single.iov_len shares this storage in ior_item_t) and the API
+ * rejects such segments with ERROR_NOACCESS (998); a half-zeroed terminator
+ * lets it scan beyond the segments. On MSVC PVOID64 is an 8-byte __ptr64 and
+ * the same bytes are stored either way. Fill through the full-width
+ * Alignment member on every leg, the segments and the null terminator alike
+ * (issue https://github.com/Mithril-mine/libmdbx-devel/issues/944). */
+STATIC_ASSERT(sizeof(ior_sgv_element) == 8);
+STATIC_ASSERT(offsetof(ior_sgv_element, Alignment) == 0);
+static inline void ior_sgv_fill(ior_sgv_element *seg, const void *data) { seg->Alignment = (uintptr_t)data; }
+
 void ior_put_event(osal_ioring_t *ior, HANDLE event) {
   ASSERT(event && event != INVALID_HANDLE_VALUE && event != ior);
   ASSERT(ior->event_stack < ior->allocated);
@@ -5885,8 +6383,15 @@ int osal_ioring_add(osal_ioring_t *ior, const size_t offset, void *data, const s
     item = ior->last;
     if (unlikely(ior_offset(item) + ior_last_bytes(ior, item) == offset) &&
         likely(ior_last_bytes(ior, item) + bytes <= MAX_IO_BYTES)) {
+      /* The gather-alignment check ORs the low bits of data, the last
+       * item's tail and both segment buffers. sgv[0] holds a host pointer
+       * (filled full-width by ior_sgv_fill()), so the low bits of the SDK's
+       * canonical Ptr64ToPtr() down-cast equal those of the original
+       * pointer; the former (uint64_t) hop widened a 32-bit pointer and
+       * tripped -Werror on mingw-32 - the first true i686 compile exposed
+       * it (issue https://github.com/Mithril-mine/libmdbx-devel/issues/923). */
       if (use_gather &&
-          ((bytes | (uintptr_t)data | ior->last_bytes | (uintptr_t)(uint64_t)item->sgv[0].Buffer) &
+          ((bytes | (uintptr_t)data | ior->last_bytes | (uintptr_t)Ptr64ToPtr(item->sgv[0].Buffer)) &
            ior_alignment_mask) == 0 &&
           (item->single.iov_len & ior_WriteFile_flag) == 0 && ior->last_sgvcnt + (size_t)segments < OSAL_IOV_MAX) {
         ASSERT(ior->overlapped_fd);
@@ -5895,11 +6400,11 @@ int osal_ioring_add(osal_ioring_t *ior, const size_t offset, void *data, const s
         ior->last_bytes += bytes;
         size_t i = 0;
         do {
-          item->sgv[ior->last_sgvcnt + i].Buffer = PtrToPtr64(data);
+          ior_sgv_fill(&item->sgv[ior->last_sgvcnt + i], data);
           data = ptr_disp(data, ior->pagesize);
         } while (++i < segments);
         ior->slots_left -= segments;
-        item->sgv[ior->last_sgvcnt += segments].Buffer = 0;
+        ior_sgv_fill(&item->sgv[ior->last_sgvcnt += segments], nullptr);
         ASSERT((item->single.iov_len & ior_WriteFile_flag) == 0);
         return MDBX_SUCCESS;
       }
@@ -5932,16 +6437,22 @@ int osal_ioring_add(osal_ioring_t *ior, const size_t offset, void *data, const s
     ASSERT((item->single.iov_len & ior_WriteFile_flag) != 0);
   } else {
     /* WriteFileGather()
-     * Deliberately leave single.iov_len == 0 (item is zero-initialized).
-     * Decoders subtract ior_WriteFile_flag from iov_len and test the low bit:
-     *   0 - 1 => SIZE_MAX, low bit set, therefore recognized as gather item. */
+     * The ior_sgv_fill() writes below keep the overlapped single.iov_len
+     * even, i.e. decoded as a gather item: on 32-bit iov_len shares storage
+     * with the upper half of sgv[0].Alignment and the zero-extended fill
+     * zeroes it deterministically, a reused item included; on 64-bit iov_len
+     * overlays sgv[1] - an aligned pointer or the terminator's zero - and
+     * only its low bit matters. Decoders subtract ior_WriteFile_flag from
+     * iov_len and test the low bit:
+     *   0 - 1 => SIZE_MAX, low bit set, therefore recognized as gather item.
+     * (issue https://github.com/Mithril-mine/libmdbx-devel/issues/944) */
     ASSERT(ior->overlapped_fd);
-    item->sgv[0].Buffer = PtrToPtr64(data);
+    ior_sgv_fill(&item->sgv[0], data);
     for (size_t i = 1; i < segments; ++i) {
       data = ptr_disp(data, ior->pagesize);
-      item->sgv[i].Buffer = PtrToPtr64(data);
+      ior_sgv_fill(&item->sgv[i], data);
     }
-    item->sgv[slots_used = segments].Buffer = 0;
+    ior_sgv_fill(&item->sgv[slots_used = segments], nullptr);
     ASSERT((item->single.iov_len & ior_WriteFile_flag) == 0);
   }
   ior->last_bytes = bytes;
@@ -6599,15 +7110,23 @@ extern NTSTATUS NTAPI NtFreeVirtualMemory(IN HANDLE ProcessHandle, IN PVOID *Bas
 
 /*----------------------------------------------------------------------------*/
 
+/* The write right on the section handle is needed by the WRITEMAP main view and by the alias
+ * view (the MDBX_META_RW_ALIAS option on, a writable non-WRITEMAP environment), nothing else:
+ * a read-only environment maps only the read-only main view and never has the alias. */
+static inline bool section_write_needed(const int flags) {
+  return (flags & MDBX_WRITEMAP) || (MDBX_META_RW_ALIAS && (flags & (MDBX_RDONLY | MDBX_WRITEMAP)) == 0);
+}
+
 int osal_msync(const osal_mmap_t *map, size_t length, enum osal_syncmode_bits mode_bits) {
   if (!MDBX_MMAP_NEEDS_JOLT && mode_bits == MDBX_SYNC_NONE)
     return MDBX_SUCCESS;
 
   if (!FlushViewOfFile(map->base, length))
     return (int)GetLastError();
-  if ((mode_bits & (MDBX_SYNC_DATA | MDBX_SYNC_IODQ)) && !FlushFileBuffers(map->fd))
-    return (int)GetLastError();
-  return MDBX_SUCCESS;
+  /* The flush granularity and the FlushFileBuffers() fallback live in the
+   * osal_fsync() (`@anchor:windows-msync-fsync-granularity`), shared with
+   * the explicit-write path instead of a second copy of the same logic. */
+  return osal_fsync(map->fd, mode_bits);
 }
 
 int osal_mmap(const int flags, osal_mmap_t *map, size_t size, const size_t limit, const unsigned options,
@@ -6665,9 +7184,8 @@ int osal_mmap(const int flags, osal_mmap_t *map, size_t size, const size_t limit
   SectionSize.QuadPart = size;
   err = NtCreateSection(&map->section,
                         /* DesiredAccess */
-                        (flags & MDBX_WRITEMAP)
-                            ? SECTION_QUERY | SECTION_MAP_READ | SECTION_EXTEND_SIZE | SECTION_MAP_WRITE
-                            : SECTION_QUERY | SECTION_MAP_READ | SECTION_EXTEND_SIZE,
+                        SECTION_QUERY | SECTION_MAP_READ | SECTION_EXTEND_SIZE |
+                            (section_write_needed(flags) ? SECTION_MAP_WRITE : 0),
                         /* ObjectAttributes */ nullptr,
                         /* MaximumSize (InitialSize) */ &SectionSize,
                         /* SectionPageProtection */
@@ -6721,6 +7239,172 @@ void osal_munmap(osal_mmap_t *map) {
   map->base = nullptr;
 }
 
+/* The read-write alias view: a second view of the SAME file mapping object (the section that
+ * dxb_mmap uses), which keeps the section alive while mapped. A non-null fixed_base requests
+ * the exact address - the reattach after an un-map/remap must land there, for a writer frozen
+ * by the thread-suspension of dxb_resize() may stand between two protocol stores with the
+ * decoded address in a register. See osal.h for the contract. */
+int osal_alias_map(const osal_mmap_t *map, size_t view_bytes, void *fixed_base, void **result_base) {
+  *result_base = nullptr;
+  void *base = fixed_base;
+  /* view_bytes arrives pre-clamped to the section size by the caller (a view may not exceed a
+   * section on Windows; only the meta region inside is ever accessed, which is always within
+   * the file - the geometry lower bound is NUM_METAS pages) */
+  SIZE_T ViewSize = view_bytes;
+  const NTSTATUS status = NtMapViewOfSection(map->section, GetCurrentProcess(), &base,
+                                             /* ZeroBits */ 0,
+                                             /* CommitSize */ 0,
+                                             /* SectionOffset */ nullptr, &ViewSize,
+                                             /* InheritDisposition */ ViewUnmap,
+                                             /* AllocationType */ 0,
+                                             /* Win32Protect */ PAGE_READWRITE);
+  if (!NT_SUCCESS(status))
+    return osal_ntstatus2errcode(status);
+  /* the second view's addresses are unknown to the tools until marked */
+  VALGRIND_MAKE_MEM_DEFINED(base, view_bytes);
+  MDBX_ASAN_UNPOISON_MEMORY_REGION(base, view_bytes);
+  *result_base = base;
+  return MDBX_SUCCESS;
+}
+
+int osal_alias_unmap(void *base, size_t view_length, size_t span_bytes, bool guarded) {
+  /* the guarded shape's guards are the two adjacent reservations flanking the view at
+   * base-GUARD and base+view_length (Windows cannot place a section view inside a MEM_RESERVE
+   * range, so they are separate allocations); the slot's own span reservation, if any, was
+   * released before the view was placed, so `span_bytes` is not needed here */
+  (void)span_bytes;
+  NTSTATUS status;
+  if (guarded) {
+    PVOID before_base = ptr_disp(base, -(ptrdiff_t)META_RW_ALIAS_GUARD_BYTES);
+    SIZE_T before_size = META_RW_ALIAS_GUARD_BYTES;
+    status = NtFreeVirtualMemory(GetCurrentProcess(), &before_base, &before_size, MEM_RELEASE);
+    if (!NT_SUCCESS(status))
+      return osal_ntstatus2errcode(status);
+    PVOID after_base = ptr_disp(base, (ptrdiff_t)view_length);
+    SIZE_T after_size = META_RW_ALIAS_GUARD_BYTES;
+    status = NtFreeVirtualMemory(GetCurrentProcess(), &after_base, &after_size, MEM_RELEASE);
+    if (!NT_SUCCESS(status))
+      return osal_ntstatus2errcode(status);
+  }
+  status = NtUnmapViewOfSection(GetCurrentProcess(), base);
+  return NT_SUCCESS(status) ? MDBX_SUCCESS : osal_ntstatus2errcode(status);
+}
+
+int osal_address_hold(uintptr_t hint, size_t bytes, void **held_base) {
+  PVOID BaseAddress = (hint != 0) ? (PVOID)hint : nullptr;
+  SIZE_T RegionSize = bytes;
+  const NTSTATUS status =
+      NtAllocateVirtualMemory(GetCurrentProcess(), &BaseAddress, 0, &RegionSize, MEM_RESERVE, PAGE_NOACCESS);
+  if (!NT_SUCCESS(status))
+    return osal_ntstatus2errcode(status);
+  if (held_base)
+    *held_base = BaseAddress;
+  return MDBX_SUCCESS;
+}
+
+int osal_address_release(void *base, size_t bytes) {
+  /* NtFreeVirtualMemory(MEM_RELEASE) takes BaseAddress = the allocation's base (as
+   * osal_address_hold() returned it) and RegionSize = 0: with MEM_RELEASE the size must be
+   * zero, for the whole allocation is freed and no partial release exists (MS Learn,
+   * NtFreeVirtualMemory). That is what every caller wants, so `bytes` - the parameter the POSIX
+   * twin munmaps with - is unused here. */
+  (void)bytes;
+  PVOID BaseAddress = base;
+  SIZE_T RegionSize = 0;
+  const NTSTATUS status = NtFreeVirtualMemory(GetCurrentProcess(), &BaseAddress, &RegionSize, MEM_RELEASE);
+  return NT_SUCCESS(status) ? MDBX_SUCCESS : osal_ntstatus2errcode(status);
+}
+
+/* Places the alias view into a span pre-reserved by osal_address_hold(): Windows releases the
+ * MEM_RESERVE span first (a section view cannot map inside a reservation) and then places the
+ * view at that address - with the two flanking guard reservations, when the guarded shape is
+ * requested. That the slot lands below the main mapping's base is the caller's design
+ * assumption (a base-less reservation carries no documented placement), which the caller
+ * re-checks after this call; the release-then-place window may also lose the range to a
+ * concurrent allocation, in which case this function fails and the caller's chain falls to
+ * the system choice. */
+int osal_alias_place_preheld(const osal_mmap_t *map, size_t view_bytes, size_t slot_span_bytes, void *preheld,
+                             bool guarded, void **result_base, size_t *placed_bytes) {
+  *result_base = nullptr;
+  *placed_bytes = 0;
+  /* the view length is the caller's clamp (meta_rw_view_bytes() has bounded the view by the file
+   * and the section sizes, a view may not exceed a section), like the POSIX twin maps the
+   * caller's clamp - the placed length comes back to the caller.
+   * slot_span_bytes names the reservation being released (the POSIX twin needs it for the
+   * failure releases; the MEM_RELEASE below frees the whole allocation regardless) */
+  (void)slot_span_bytes;
+  const size_t placed = view_bytes;
+  const size_t span_bytes = osal_alias_span_bytes(placed, guarded);
+  int rc = osal_address_release(preheld, span_bytes);
+  if (unlikely(rc != MDBX_SUCCESS))
+    return rc;
+
+  if (!guarded) {
+    void *base = preheld;
+    rc = osal_alias_map(map, placed, preheld, &base);
+    if (unlikely(rc != MDBX_SUCCESS))
+      return rc;
+    *result_base = base;
+    *placed_bytes = placed;
+    return MDBX_SUCCESS;
+  }
+
+  void *guard_before = preheld;
+  rc = osal_address_hold((uintptr_t)preheld, META_RW_ALIAS_GUARD_BYTES, nullptr);
+  if (unlikely(rc != MDBX_SUCCESS))
+    return rc;
+  void *base = ptr_disp(preheld, META_RW_ALIAS_GUARD_BYTES);
+  rc = osal_alias_map(map, placed, base, &base);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    (void)osal_address_release(guard_before, META_RW_ALIAS_GUARD_BYTES);
+    return rc;
+  }
+  rc = osal_address_hold((uintptr_t)ptr_disp(base, placed), META_RW_ALIAS_GUARD_BYTES, nullptr);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    /* the internal teardown: the view is unmapped and the before-flank released UNCONDITIONALLY,
+     * so a failing teardown step neither leaks its reservation nor masks the hold failure that
+     * caused this path - the teardown's statuses go to the log, the hold failure is the rc */
+    const NTSTATUS unmap = NtUnmapViewOfSection(GetCurrentProcess(), base);
+    if (!NT_SUCCESS(unmap))
+      VERBOSE("the teardown unmap of the placed alias view failed, errcode %d", osal_ntstatus2errcode(unmap));
+    LOG_IFERR(osal_address_release(guard_before, META_RW_ALIAS_GUARD_BYTES));
+    return rc;
+  }
+  *result_base = base;
+  *placed_bytes = placed;
+  return MDBX_SUCCESS;
+}
+
+/* The guarded span `[guard | view | guard]`: Windows cannot place a section view inside a
+ * MEM_RESERVE range (and cannot partially release one), so the guards are the two adjacent
+ * inaccessible reservations with the view mapped exactly between them. A failed attempt tears
+ * down its own pieces; the caller retries another hint. The view's marks are taken by the
+ * osal_alias_map() inside (the tools' addresses), the PROT_NOACCESS flanks need none. */
+int osal_alias_guard_map(const osal_mmap_t *map, size_t view_bytes, uintptr_t hint, void **result_base) {
+  *result_base = nullptr;
+  void *guard_before = nullptr;
+  int rc = osal_address_hold(hint, META_RW_ALIAS_GUARD_BYTES, &guard_before);
+  if (unlikely(rc != MDBX_SUCCESS))
+    return rc;
+
+  void *base = ptr_disp(guard_before, META_RW_ALIAS_GUARD_BYTES);
+  rc = osal_alias_map(map, view_bytes, base, &base);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    (void)osal_address_release(guard_before, META_RW_ALIAS_GUARD_BYTES);
+    return rc;
+  }
+
+  rc = osal_address_hold((uintptr_t)ptr_disp(base, view_bytes), META_RW_ALIAS_GUARD_BYTES, nullptr);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    (void)osal_alias_unmap(base, view_bytes, 0, false);
+    (void)osal_address_release(guard_before, META_RW_ALIAS_GUARD_BYTES);
+    return rc;
+  }
+
+  *result_base = base;
+  return MDBX_SUCCESS;
+}
+
 int osal_mresize(const int flags, osal_mmap_t *map, size_t size, size_t limit) {
   int rc = osal_filesize(map->fd, &map->filesize);
   VERBOSE("flags 0x%x, size %zu, limit %zu, filesize %" PRIu64, flags, size, limit, map->filesize);
@@ -6759,17 +7443,24 @@ int osal_mresize(const int flags, osal_mmap_t *map, size_t size, size_t limit) {
     if (unlikely(err != MDBX_SUCCESS))
       return err;
 
-    /* check ability of address space for growth before unmap */
+    /* check ability of address space for growth before unmap: the probe is fail-fast for the
+     * common free case; a conflicting range with the move permission proceeds to the un-map/remap,
+     * which relocates the base when the old base cannot host the new extent (the reservation below
+     * conflicts, the fixed-base map view fails, and the MAY_MOVE leg re-maps elsewhere). The caller
+     * strips the move permission when a relocation would be unsafe (dxb_resize()). */
     PVOID BaseAddress = (PBYTE)map->base + map->limit;
     SIZE_T RegionSize = limit - map->limit;
     status = NtAllocateVirtualMemory(GetCurrentProcess(), &BaseAddress, 0, &RegionSize, MEM_RESERVE, PAGE_NOACCESS);
-    if (status == (NTSTATUS) /* STATUS_CONFLICTING_ADDRESSES */ 0xC0000018)
-      return MDBX_UNABLE_EXTEND_MAPSIZE;
-    if (!NT_SUCCESS(status))
-      return osal_ntstatus2errcode(status);
-
-    status = NtFreeVirtualMemory(GetCurrentProcess(), &BaseAddress, &RegionSize, MEM_RELEASE);
-    if (!NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+      status = NtFreeVirtualMemory(GetCurrentProcess(), &BaseAddress, &RegionSize, MEM_RELEASE);
+      if (!NT_SUCCESS(status))
+        return osal_ntstatus2errcode(status);
+    } else if (status == (NTSTATUS) /* STATUS_CONFLICTING_ADDRESSES */ 0xC0000018) {
+      /* the growth room is occupied: nothing was reserved to release, and the un-map/remap below
+       * relocates the base when the move is permitted, otherwise the refusal is immediate */
+      if ((flags & MDBX_MRESIZE_MAY_MOVE) == 0)
+        return MDBX_UNABLE_EXTEND_MAPSIZE;
+    } else
       return osal_ntstatus2errcode(status);
   }
 
@@ -6797,6 +7488,16 @@ int osal_mresize(const int flags, osal_mmap_t *map, size_t size, size_t limit) {
    * when this memory will re-used by malloc or another mmapping.
    * See https://libmdbx.dqdkfa.ru/dead-github/pull/93#issuecomment-613687203 */
   MDBX_ASAN_UNPOISON_MEMORY_REGION(map->base, map->limit);
+  /* The rollback target, saved before the un-map: the MAY_MOVE legs below clear map->base to let
+   * the new view be placed anywhere, and a failure of the new placement must restore the previous
+   * mapping through the existing rollback leg (below) instead of bailing out with a destroyed
+   * mapping (the caller would poison the environment, see dxb_resize()). The restore itself still
+   * honours MAY_MOVE: it places the view at the saved old_base only while that range is free - in
+   * the race with a non-database thread the range may be taken, and a permitted move then
+   * relocates the restored mapping (the conflicting-reservation and map-view legs below). */
+  void *const old_base = map->base;
+  /* the rollback pass (below) restores the previous mapping and must not touch the datafile */
+  bool rollback = false;
   status = NtUnmapViewOfSection(GetCurrentProcess(), map->base);
   if (!NT_SUCCESS(status))
     return osal_ntstatus2errcode(status);
@@ -6835,11 +7536,13 @@ retry_file_and_section:
       goto bailout_ntstatus /* no way to recovery */;
 
     if (flags & MDBX_MRESIZE_MAY_MOVE)
-      /* the base address could be changed */
+      /* the base address could be changed: the new view may be placed anywhere,
+       * old_base above remembers the rollback target */
       map->base = nullptr;
   }
 
-  if ((flags & MDBX_RDONLY) == 0 && map->filesize != size) {
+  /* the rollback pass never resizes the datafile, see the rollback leg below */
+  if (!rollback && (flags & MDBX_RDONLY) == 0 && map->filesize != size) {
     err = osal_fsetsize(map->fd, size);
     if (err == MDBX_SUCCESS)
       map->filesize = size;
@@ -6850,9 +7553,8 @@ retry_file_and_section:
   SectionSize.QuadPart = size;
   status = NtCreateSection(&map->section,
                            /* DesiredAccess */
-                           (flags & MDBX_WRITEMAP)
-                               ? SECTION_QUERY | SECTION_MAP_READ | SECTION_EXTEND_SIZE | SECTION_MAP_WRITE
-                               : SECTION_QUERY | SECTION_MAP_READ | SECTION_EXTEND_SIZE,
+                           SECTION_QUERY | SECTION_MAP_READ | SECTION_EXTEND_SIZE |
+                               (section_write_needed(flags) ? SECTION_MAP_WRITE : 0),
                            /* ObjectAttributes */ nullptr,
                            /* MaximumSize (InitialSize) */ &SectionSize,
                            /* SectionPageProtection */
@@ -6892,12 +7594,24 @@ retry_mapview:;
     NtClose(map->section);
     map->section = nullptr;
 
-    if (map->base && (size != map->current || limit != map->limit)) {
-      /* try remap with previously size and limit,
-       * but will return MDBX_UNABLE_EXTEND_MAPSIZE on success */
+    if (old_base && (size != map->current || limit != map->limit)) {
+      /* try remap with previously size and limit, but will return
+       * MDBX_UNABLE_EXTEND_MAPSIZE on success: the previous mapping is restored
+       * at the saved old_base - which the MAY_MOVE legs above may have cleared
+       * from map->base - so the environment stays alive and the refusal is
+       * repeatable instead of a bailout with the destroyed mapping. The retry
+       * restores the mapping at the old extent, and the datafile keeps its size
+       * (pass 1's extension included): a size above the mapping is the normal
+       * state, the extra tail is reclaimed by the next shrink - no truncation
+       * on the rollback pass, or a foreign process's committed tail would be
+       * lost, for nothing maps the file here and osal_fsetsize() would succeed */
       rc = (limit > map->limit) ? MDBX_UNABLE_EXTEND_MAPSIZE : MDBX_EPERM;
       size = map->current;
       ReservedSize = limit = map->limit;
+      map->base = old_base;
+      rollback = true;
+      /* not covered by a unit: injecting this failure needs a Windows-only fault
+       * injection, the recovery leg is left to review and CI scrutiny */
       goto retry_file_and_section;
     }
 
@@ -8191,6 +8905,91 @@ int osal_check_fs_local(mdbx_filehandle_t handle, int flags) {
   return MDBX_SUCCESS;
 }
 
+/* The binding is compiled for every POSIX flavor (not gated by the flavor:
+ * the alloy build turns MDBX_INTERNAL into static, and a flavor-gated
+ * definition would leave the osal.h declarations without bodies). Only the
+ * MDBX_LOCKING_FUTEX flavor calls these, hence MDBX_MAYBE_UNUSED. */
+
+#if defined(__APPLE__)
+/* The prototypes are declared here instead of including the SDK header, so
+ * any SDK version builds: the symbols are weak-imported, resolved by dyld at
+ * load time and probed at runtime. On a host older than macOS 14.4 they stay
+ * unresolved and osal_futex_usable() returns false, turning the environment
+ * creation into MDBX_ENOSYS (no runtime fallback between the locking flavors).
+ * The C ABI is stable and published by Apple's libplatform; the flag and
+ * clockid values below are copied from <os/os_sync_wait_on_address.h> and
+ * <os/clock.h> of the same distribution. */
+extern int os_sync_wait_on_address_with_timeout(void *addr, uint64_t value, size_t size, uint32_t flags,
+                                                uint32_t clockid, uint64_t timeout_ns) MDBX_WEAK_IMPORT_ATTRIBUTE;
+extern int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags) MDBX_WEAK_IMPORT_ATTRIBUTE;
+
+/* os_sync_wait_on_address_flags_t / os_sync_wake_on_address_flags_t: the
+ * SHARED mode matches the waiters of a shared mapping across the processes;
+ * the wake must pass the flag of the same address's waits, and a word that is
+ * private to the process must not use it: Apple documents a mode, a size or
+ * an address that differs between the wait and the wake of one address as an
+ * EINVAL. */
+#define OSAL_SYNC_WAIT_ON_ADDRESS_SHARED UINT32_C(0x00000001)
+#define OSAL_SYNC_WAKE_BY_ADDRESS_SHARED UINT32_C(0x00000001)
+
+/* os_clockid_t: the only value published by <os/clock.h>. The timeout is
+ * documented in nanoseconds, whatever the mach absolute time timebase of
+ * the host is. */
+#define OSAL_OS_CLOCK_MACH_ABSOLUTE_TIME UINT32_C(32)
+#endif /* __APPLE__ */
+
+MDBX_MAYBE_UNUSED bool osal_futex_usable(void) {
+#if defined(__APPLE__)
+  return &os_sync_wait_on_address_with_timeout && &os_sync_wake_by_address_all;
+#else
+  /* Not bound yet: OpenBSD futex(2), Haiku, ... are the future arms above. */
+  return false;
+#endif /* __APPLE__ */
+}
+
+MDBX_MAYBE_UNUSED int osal_futex_wait(volatile void *addr, uint64_t value, uint64_t timeout_ns, bool shared) {
+#if defined(__APPLE__)
+  if (unlikely(!&os_sync_wait_on_address_with_timeout))
+    return ENOSYS;
+  /* A negative return means an errno-like failure, including ETIMEDOUT at
+   * the expiry and EINTR for an interrupt/spurious wakeup; a non-negative
+   * return means the wait has been left and the word must be re-read. The
+   * volatile qualifier is dropped explicitly: the kernel accesses the word
+   * through its own mapping, and our atomic accesses are volatile anyway. */
+  const int rc = os_sync_wait_on_address_with_timeout((void *)(uintptr_t)addr, value, sizeof(uint64_t),
+                                                      shared ? OSAL_SYNC_WAIT_ON_ADDRESS_SHARED
+                                                             : UINT32_C(0) /* OS_SYNC_WAIT_ON_ADDRESS_NONE */,
+                                                      OSAL_OS_CLOCK_MACH_ABSOLUTE_TIME, timeout_ns);
+  /* The wrapper reports a failure as -1 with the errno set, on each of its three
+   * failure paths (libplatform, src/os/lock.c: os_sync_wait_on_address_with_timeout). */
+  return (rc < 0) ? errno : 0;
+#else
+  (void)addr;
+  (void)value;
+  (void)timeout_ns;
+  (void)shared;
+  return ENOSYS;
+#endif /* __APPLE__ */
+}
+
+MDBX_MAYBE_UNUSED void osal_futex_wake_all(volatile void *addr, bool shared) {
+#if defined(__APPLE__)
+  if (unlikely(!&os_sync_wake_by_address_all))
+    return;
+  /* ENOENT (nobody waiting) and any other outcome are silently ignored
+   * without consequences: a waiter always re-reads the word and retries by
+   * itself (and the probe schedule is independent of the wait outcomes).
+   * The size matches the flavor's 8-byte owner word, which is what the
+   * waiters of src/lck-futex.c register with; the flag must be the one of
+   * the waits on this address. */
+  (void)os_sync_wake_by_address_all((void *)(uintptr_t)addr, sizeof(uint64_t),
+                                    shared ? OSAL_SYNC_WAKE_BY_ADDRESS_SHARED : UINT32_C(0));
+#else
+  (void)addr;
+  (void)shared;
+#endif /* __APPLE__ */
+}
+
 extern size_t osal_iov_max; /* defined in osal-ioring.c under the same condition */
 
 void osal_ctor(void) {
@@ -8772,6 +9571,183 @@ void osal_munmap(osal_mmap_t *map) {
   map->limit = 0;
   map->current = 0;
   map->base = nullptr;
+}
+
+/* The read-write alias view: a second MAP_SHARED mapping of the same file. A non-null
+ * fixed_base is a pure hint here (POSIX never reattaches, and the hint keeps the view out of
+ * the main mapping's growth room, where the mremap in place needs free space); the system
+ * chooses the address otherwise. See osal.h for the contract. */
+int osal_alias_map(const osal_mmap_t *map, size_t view_bytes, void *fixed_base, void **result_base) {
+  *result_base = nullptr;
+  /* view_bytes arrives pre-clamped to the file/section size by the caller (a view may not
+   * exceed a section on Windows; only the meta region inside is ever accessed, which is always
+   * within the file - the geometry lower bound is NUM_METAS pages) */
+  void *const ptr = mmap(fixed_base, view_bytes, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_FILE | MAP_CONCEAL | MAP_NORESERVE, map->fd, 0);
+  if (unlikely(ptr == MAP_FAILED))
+    return LOG_IFERR(errno);
+
+#ifdef MADV_DONTFORK
+  if (unlikely(madvise(ptr, view_bytes, MADV_DONTFORK) != 0)) {
+    const int err = errno;
+    (void)munmap(ptr, view_bytes);
+    return LOG_IFERR(err);
+  }
+#endif /* MADV_DONTFORK */
+#ifdef MADV_NOHUGEPAGE
+  (void)madvise(ptr, view_bytes, MADV_NOHUGEPAGE);
+#endif /* MADV_NOHUGEPAGE */
+#ifdef MADV_DONTDUMP
+  if (unlikely(madvise(ptr, view_bytes, MADV_DONTDUMP) != 0)) {
+    const int err = errno;
+    (void)munmap(ptr, view_bytes);
+    return LOG_IFERR(err);
+  }
+#endif /* MADV_DONTDUMP */
+
+  /* the second view's addresses are unknown to the tools until marked */
+  VALGRIND_MAKE_MEM_DEFINED(ptr, view_bytes);
+  MDBX_ASAN_UNPOISON_MEMORY_REGION(ptr, view_bytes);
+
+  *result_base = ptr;
+  return MDBX_SUCCESS;
+}
+
+int osal_alias_unmap(void *base, size_t view_length, size_t span_bytes, bool guarded) {
+  /* the span to free: the pre-held slot's whole reservation when the caller passes it (the
+   * guarded shape maps the slot's interior, the plain one the slot itself - both begin at the
+   * slot's base, and the bare reservation beyond the clamped view goes with it), otherwise the
+   * guarded/plain shape's own span around the view; every range is freed exactly once */
+  const size_t bytes = span_bytes ? span_bytes : osal_alias_span_bytes(view_length, guarded);
+  void *const begin = guarded ? ptr_disp(base, -(ptrdiff_t)META_RW_ALIAS_GUARD_BYTES) : base;
+  MDBX_ASAN_UNPOISON_MEMORY_REGION(begin, bytes);
+  if (unlikely(munmap(begin, bytes)))
+    return LOG_IFERR(errno);
+  return MDBX_SUCCESS;
+}
+
+/* The guarded span `[guard | view | guard]`: one anonymous PROT_NONE reservation with the file
+ * view mapped MAP_FIXED inside it, placed at the hint's address. */
+int osal_alias_guard_map(const osal_mmap_t *map, size_t view_bytes, uintptr_t hint, void **result_base) {
+  *result_base = nullptr;
+  const size_t span_bytes = 2 * META_RW_ALIAS_GUARD_BYTES + view_bytes;
+  void *const span = mmap((void *)hint, span_bytes, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+  if (unlikely(span == MAP_FAILED))
+    return LOG_IFERR(errno);
+
+  void *const base = ptr_disp(span, META_RW_ALIAS_GUARD_BYTES);
+  void *const ptr =
+      mmap(base, view_bytes, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED | MAP_FILE | MAP_NORESERVE, map->fd, 0);
+  if (unlikely(ptr != base)) {
+    const int err = (ptr == MAP_FAILED) ? errno : EINVAL;
+    if (ptr != MAP_FAILED)
+      (void)munmap(ptr, view_bytes);
+    (void)munmap(span, span_bytes);
+    return LOG_IFERR(err);
+  }
+
+#ifdef MADV_DONTFORK
+  if (unlikely(madvise(span, span_bytes, MADV_DONTFORK) != 0)) {
+    const int err = errno;
+    (void)munmap(span, span_bytes);
+    return LOG_IFERR(err);
+  }
+#endif /* MADV_DONTFORK */
+#ifdef MADV_NOHUGEPAGE
+  (void)madvise(span, span_bytes, MADV_NOHUGEPAGE);
+#endif /* MADV_NOHUGEPAGE */
+#ifdef MADV_DONTDUMP
+  if (unlikely(madvise(span, span_bytes, MADV_DONTDUMP) != 0)) {
+    const int err = errno;
+    (void)munmap(span, span_bytes);
+    return LOG_IFERR(err);
+  }
+#endif /* MADV_DONTDUMP */
+
+  /* the view's addresses are unknown to the tools until marked (the span's flanks are
+   * PROT_NONE and need no mark) */
+  VALGRIND_MAKE_MEM_DEFINED(base, view_bytes);
+  MDBX_ASAN_UNPOISON_MEMORY_REGION(base, view_bytes);
+
+  *result_base = base;
+  return MDBX_SUCCESS;
+}
+
+/* Places the alias view into a span pre-reserved by osal_address_hold(): POSIX maps the view
+ * into the held reservation with MAP_FIXED - no release-remap, no race, the sanctioned
+ * own-reservation pattern; the guarded shape keeps its PROT_NONE flanks (the view replaces only
+ * the reservation's middle). The view length is the caller's clamp (bounded by the
+ * file/section); any slot tail beyond the clamp stays a bare reservation, which is why the
+ * slot's whole span arrives as slot_span_bytes and every failure path releases the slot by it. */
+int osal_alias_place_preheld(const osal_mmap_t *map, size_t view_bytes, size_t slot_span_bytes, void *preheld,
+                             bool guarded, void **result_base, size_t *placed_bytes) {
+  *result_base = nullptr;
+  *placed_bytes = 0;
+  /* the view is mapped with the CALLER's clamp: the file/section bounds the view (beyond it
+   * the mapping is unmappable, and that tail stays a bare reservation inside the slot - the
+   * unmap releases the whole reservation, tail included) */
+  const size_t map_bytes = view_bytes;
+  void *const base = guarded ? ptr_disp(preheld, (ptrdiff_t)META_RW_ALIAS_GUARD_BYTES) : preheld;
+  void *const ptr =
+      mmap(base, map_bytes, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED | MAP_FILE | MAP_NORESERVE, map->fd, 0);
+  if (unlikely(ptr != base)) {
+    const int err = (ptr == MAP_FAILED) ? errno : EINVAL;
+    if (ptr != MAP_FAILED)
+      (void)munmap(ptr, map_bytes);
+    (void)munmap(preheld, slot_span_bytes);
+    return LOG_IFERR(err);
+  }
+
+#if defined(MADV_DONTFORK) || defined(MADV_NOHUGEPAGE) || defined(MADV_DONTDUMP)
+  /* scoped here: the platforms defining none of the advices (macOS) must not keep the state;
+   * the whole slot is advised, the bare-reservation tail included */
+  const size_t span_bytes = slot_span_bytes;
+#ifdef MADV_DONTFORK
+  if (unlikely(madvise(preheld, span_bytes, MADV_DONTFORK) != 0)) {
+    const int err = errno;
+    (void)munmap(preheld, span_bytes);
+    return LOG_IFERR(err);
+  }
+#endif /* MADV_DONTFORK */
+#ifdef MADV_NOHUGEPAGE
+  (void)madvise(preheld, span_bytes, MADV_NOHUGEPAGE);
+#endif /* MADV_NOHUGEPAGE */
+#ifdef MADV_DONTDUMP
+  if (unlikely(madvise(preheld, span_bytes, MADV_DONTDUMP) != 0)) {
+    const int err = errno;
+    (void)munmap(preheld, span_bytes);
+    return LOG_IFERR(err);
+  }
+#endif /* MADV_DONTDUMP */
+#endif /* any of the MADV advices */
+
+  /* the view's addresses are unknown to the tools until marked (any slot tail beyond the clamp
+   * stays a bare reservation and is never accessed) */
+  VALGRIND_MAKE_MEM_DEFINED(base, map_bytes);
+  MDBX_ASAN_UNPOISON_MEMORY_REGION(base, map_bytes);
+
+  *result_base = base;
+  *placed_bytes = map_bytes;
+  return MDBX_SUCCESS;
+}
+
+/* The POSIX twins of the Windows osal_address_hold()/release(): an anonymous PROT_NONE
+ * reservation and its munmap. The system-chosen placement follows the platform's own mmap
+ * policy (Linux places it top-down), which is fine for the twins' callers: on POSIX the
+ * below-the-main-mapping placement is only an optimization, the geometry changes tolerate a
+ * neighbor through the mremap(MAYMOVE) relocation. */
+int osal_address_hold(uintptr_t hint, size_t bytes, void **held_base) {
+  void *const ptr = mmap((void *)hint, bytes, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+  if (unlikely(ptr == MAP_FAILED))
+    return LOG_IFERR(errno);
+  *held_base = ptr;
+  return MDBX_SUCCESS;
+}
+
+int osal_address_release(void *base, size_t bytes) {
+  if (unlikely(munmap(base, bytes)))
+    return LOG_IFERR(errno);
+  return MDBX_SUCCESS;
 }
 
 int osal_mresize(const int flags, osal_mmap_t *map, size_t size, size_t limit) {
@@ -10346,6 +11322,7 @@ __cold static int compacting_walk(ctx_t *ctx, MDBX_cursor *mc, pgno_t *const par
             if (unlikely(rc != MDBX_SUCCESS))
               goto bailout;
           } else if (node_flags(node) & N_TREE) {
+            /* @anchor: copy-walk-corrupt-node-size */
             if (!MDBX_DISABLE_VALIDATION && unlikely(node_ds(node) != sizeof(tree_t))) {
               ERROR("%s/%d: %s %u", "MDBX_CORRUPTED", MDBX_CORRUPTED, "invalid dupsort sub-tree node size",
                     (unsigned)node_ds(node));
@@ -10390,6 +11367,7 @@ __cold static int compacting_walk(ctx_t *ctx, MDBX_cursor *mc, pgno_t *const par
           if (unlikely(rc != MDBX_SUCCESS))
             goto bailout;
           mc->top_and_stash = mc->top + 1;
+          /* @anchor: copy-walk-cursor-full */
           if (unlikely(mc->top >= deep_limit)) {
             rc = MDBX_CURSOR_FULL;
             goto bailout;
@@ -10530,6 +11508,7 @@ __cold static int copy_with_compacting(MDBX_env *env, MDBX_txn *txn, mdbx_fileha
     rc = outer_first(&couple.outer, &key, &data);
     while (rc == MDBX_SUCCESS) {
       const char *const reason = gc_check_rowdata(txn, data);
+      /* @anchor: copy-gc-rowdata-corrupt */
       if (unlikely(reason)) {
         ERROR("%s/%d: %s", "MDBX_CORRUPTED", MDBX_CORRUPTED, reason);
         return MDBX_CORRUPTED;
@@ -10585,12 +11564,14 @@ __cold static int copy_with_compacting(MDBX_env *env, MDBX_txn *txn, mdbx_fileha
         compacting_toggle_write_buffers(&ctx);
 
       if (likely(rc == MDBX_SUCCESS) && unlikely(meta->geometry.first_unallocated != ctx.first_unallocated)) {
+        /* @anchor: copy-post-walk-page-mismatch */
         if (ctx.first_unallocated > meta->geometry.first_unallocated) {
           ERROR("the source DB %s: post-compactification used pages %" PRIaPGNO " %c expected %" PRIaPGNO,
                 "has double-used pages or other corruption", ctx.first_unallocated, '>',
                 meta->geometry.first_unallocated);
           rc = MDBX_CORRUPTED; /* corrupted DB */
         }
+        /* @anchor: copy-pipe-root-mismatch */
         if (ctx.first_unallocated < meta->geometry.first_unallocated) {
           WARNING("the source DB %s: post-compactification used pages %" PRIaPGNO " %c expected %" PRIaPGNO,
                   "has page leak(s)", ctx.first_unallocated, '<', meta->geometry.first_unallocated);
@@ -10880,6 +11861,25 @@ __cold static int copy2fd(MDBX_txn *txn, mdbx_filehandle_t fd, MDBX_copy_flags_t
     if (likely(mask_err == MDBX_SUCCESS))
       copy_sigpipe_done(&saved_mask);
 #endif /* EPIPE */
+    /* Every corruption-indicator exit of the compacting copy - its walk's
+     * deep-descent stack limit (MDBX_CURSOR_FULL) and its own corruption
+     * checks (MDBX_CORRUPTED) - funnels to this one store: the codes indicate
+     * corruption (per mdbx.h, "branch-pages loop") and must leave the
+     * transaction the copy runs on marked broken, for a caller that ignores
+     * the error must not keep the operation working (the
+     * "cursor-full-marks-transaction" lemma of
+     * docs/engineering/libmdbx-invariants.md). copy_asis() returns neither
+     * code, so the check is inert on the non-compacting leg. The one
+     * exception to the unchanged return: an osal_thread_join() failure after
+     * an indicator was already detected returns its own code instead, and
+     * this store does not run - practically unreachable (EINVAL/ESRCH/EDEADLK
+     * from pthread_join; on Windows WAIT_FAILED maps to the GetLastError()
+     * code); whether the indicator should win there is the
+     * owner's open question.
+     * https://github.com/Mithril-mine/libmdbx-devel/issues/870 */
+    /* @anchor: copy2fd-indicator-exit-marks-txn */
+    if (unlikely(rc == MDBX_CORRUPTED || rc == MDBX_CURSOR_FULL))
+      txn->flags |= MDBX_TXN_ERROR;
 
     if (likely(rc == MDBX_SUCCESS))
       rc = mdbx_txn_unpark(txn, false);
@@ -11028,6 +12028,7 @@ __cold static int copy2pathname(MDBX_txn *txn, const pathchar_t *dest_path, MDBX
 
   /* A lock conflict means that another process (e.g. a concurrent copy) owns
    * the file, even if this call has just created it. */
+  /* @anchor: api-copy-locked-by-other-branch */
   const bool locked_by_other = osal_is_sharing_violation_error(rc);
 #endif /* Windows / POSIX */
 
@@ -11180,6 +12181,7 @@ MDBX_cursor *mdbx_cursor_create(void *context) {
 }
 
 static int cursor_rebind(MDBX_txn *txn, MDBX_cursor *mc, MDBX_dbi dbi) {
+  /* @anchor: cursor-rebind-free-dbi-eaccess */
   if (unlikely(dbi == FREE_DBI) && ((txn->flags & txn_ro_both) == 0 || txn->parent))
     return LOG_IFERR(MDBX_EACCESS);
 
@@ -11188,8 +12190,15 @@ static int cursor_rebind(MDBX_txn *txn, MDBX_cursor *mc, MDBX_dbi dbi) {
     return LOG_IFERR(rc);
 
   if (mc->signature == cur_signature_live) {
-    if (mc->txn == txn && cursor_dbi(mc) == dbi)
+    /* dbi_state вместо cursor_dbi(): сравнение эквивалентно, но не выполняет assert на номере
+     * dbi-слота. Поэтому перепривязка «утонувшего» курсора (cursor_drowned(), распознаётся в
+     * cursor_check(), @anchor: cursor-check-drowned-baddbi) к валидному хендлу отвечает SUCCESS -
+     * как разрешает документированный контракт mdbx_cursor_bind(): для такого курсора сравнение
+     * всегда ложно, дальше unbind/cursor_init() перепривязывают его, и курсор снова пригоден.
+     * Валидность самого dbi проверена dbi_check() выше. */
+    if (mc->txn == txn && likely(mc->dbi_state == txn->dbi_state + dbi))
       return MDBX_SUCCESS;
+    /* @anchor: cursor-rebind-backup-einval */
     if (unlikely(mc->backup)) /* Cursor from parent transaction */
       return LOG_IFERR(MDBX_EINVAL);
     rc = mdbx_cursor_unbind(mc);
@@ -11221,7 +12230,7 @@ int mdbx_cursor_renew(MDBX_txn *txn, MDBX_cursor *mc) {
   if (unlikely(rc != MDBX_SUCCESS))
     return LOG_IFERR(rc);
 
-  return cursor_rebind(txn, mc, (MDBX_dbi)((kvx_t *)mc->clc - txn->env->kvs));
+  return cursor_rebind(txn, mc, (MDBX_dbi)cursor_dbi_from_clc(mc, txn));
 }
 
 int mdbx_cursor_reset(MDBX_cursor *mc) {
@@ -11256,12 +12265,21 @@ int mdbx_cursor_unbind(MDBX_cursor *mc) {
   if (unlikely(mc->signature != cur_signature_live))
     return (mc->signature == cur_signature_ready4dispose) ? MDBX_SUCCESS : LOG_IFERR(MDBX_EBADSIGN);
 
+  /* @anchor: api-cursor-unbind-backup-todo-einval */
   if (unlikely(mc->backup)) /* Cursor from parent transaction */
     /* TODO: реализовать при переходе на двусвязный список курсоров */
     return LOG_IFERR(MDBX_EINVAL);
 
   int rc = check_txn(mc->txn, MDBX_TXN_FINISHED | MDBX_TXN_HAS_CHILD);
   if (unlikely(rc != MDBX_SUCCESS)) {
+    /* @anchor: api-cursor-unbind-drowned-baddbi */
+    if (rc == MDBX_BAD_TXN && unlikely(cursor_drowned(mc)) && check_txn(mc->txn, MDBX_TXN_FINISHED) == MDBX_SUCCESS)
+      /* Транзакция жива, но активна вложенная, а dbi-слот курсора освобождён: ниже цикл
+       * «специального случая» зовёт cursor_dbi(), который для «утонувшего» курсора выполняет
+       * assert на номере освободившегося слота (и без ассертов читает дикий номер). Отвечаем
+       * MDBX_BAD_DBI, как остальные операции такого курсора (cursor_check(),
+       * @anchor: cursor-check-drowned-baddbi). */
+      return LOG_IFERR(MDBX_BAD_DBI);
     for (const MDBX_txn *txn = mc->txn; rc == MDBX_BAD_TXN && check_txn(txn, MDBX_TXN_FINISHED) == MDBX_SUCCESS;
          txn = txn->nested)
       if (dbi_state(txn, cursor_dbi(mc)) == 0)
@@ -11278,7 +12296,10 @@ int mdbx_cursor_unbind(MDBX_cursor *mc) {
   }
 
   if (mc->next != mc) {
-    const size_t dbi = cursor_dbi(mc);
+    /* dbi-номер из clc: и для обычного курсора это его слот, а для «утонувшего» - единственный
+     * способ, ибо cursor_dbi() выполняет assert (см. cursor_drowned(),
+     * @anchor: cursor-check-drowned-baddbi), - как в mdbx_cursor_renew(). */
+    const size_t dbi = cursor_dbi_from_clc(mc, mc->txn);
     cASSERT0(mc, dbi < mc->txn->n_dbi);
     cASSERT0(mc, &mc->txn->env->kvs[dbi].clc == mc->clc);
     if (dbi < mc->txn->n_dbi) {
@@ -11353,7 +12374,10 @@ int mdbx_cursor_close2(MDBX_cursor *mc) {
   }
 
   if (mc->next != mc) {
-    const size_t dbi = cursor_dbi(mc);
+    /* dbi-номер из clc: и для обычного курсора это его слот, а для «утонувшего» - единственный
+     * способ, ибо cursor_dbi() выполняет assert (см. cursor_drowned(),
+     * @anchor: cursor-check-drowned-baddbi), - как в mdbx_cursor_renew(). */
+    const size_t dbi = cursor_dbi_from_clc(mc, mc->txn);
     cASSERT0(mc, dbi < mc->txn->n_dbi);
     cASSERT0(mc, &mc->txn->env->kvs[dbi].clc == mc->clc);
     if (likely(dbi < txn->n_dbi)) {
@@ -11620,6 +12644,7 @@ __hot static int scan_continue(MDBX_cursor *mc, MDBX_predicate_func predicate, v
   case MDBX_NEXT_DUP:
   case MDBX_NEXT_NODUP:
     for (;;) {
+      /* @anchor: api-cursor-scan-predicate-return */
       rc = predicate(context, key, value, arg);
       if (rc != MDBX_RESULT_FALSE)
         return rc;
@@ -11628,9 +12653,9 @@ __hot static int scan_continue(MDBX_cursor *mc, MDBX_predicate_func predicate, v
         /* The z_eof_hard flag of a failed next-op is internal state and must not be exposed to outer code,
          * exactly as cursor_ops() and mdbx_cursor_bunch_delete() clear it: the cursor stays positioned on
          * the last element, but with the flag the subsequent mdbx_cursor_del() refused with MDBX_ENODATA
-         * and MDBX_PREV returned the last record again (issue #707). */
+         * and MDBX_PREV returned the last record again (issue
+         * https://github.com/Mithril-mine/libmdbx-devel/issues/707). */
         eof_hard_clear(mc);
-        eof_hard_clear(&((cursor_couple_t *)mc)->inner.cursor);
         return (rc == MDBX_NOTFOUND || rc == MDBX_ENODATA) ? MDBX_RESULT_FALSE : rc;
       }
     }
@@ -11750,6 +12775,7 @@ int mdbx_cursor_get_batch(MDBX_cursor *mc, size_t *count, MDBX_val *pairs, size_
     return LOG_IFERR(MDBX_EINVAL);
   }
 
+  /* @anchor: api-cursor-get-batch-eof */
   const page_t *mp = mc->pg[mc->top];
   size_t nkeys = page_numkeys(mp);
   size_t ki = mc->ki[mc->top];
@@ -11826,7 +12852,10 @@ MDBX_txn *mdbx_cursor_txn(const MDBX_cursor *mc) {
 }
 
 MDBX_dbi mdbx_cursor_dbi(const MDBX_cursor *mc) {
-  if (unlikely(!mc || mc->signature != cur_signature_live))
+  if (unlikely(!mc || mc->signature != cur_signature_live) || unlikely(cursor_drowned(mc)))
+    /* Для «утонувшего» курсора cursor_dbi() выполняет assert на номере освобождённого
+     * слота, поэтому отвечаем UINT_MAX - как для неживого курсора (cursor_drowned(),
+     * @anchor: cursor-check-drowned-baddbi). */
     return UINT_MAX;
   return (MDBX_dbi)cursor_dbi(mc);
 }
@@ -11834,6 +12863,7 @@ MDBX_dbi mdbx_cursor_dbi(const MDBX_cursor *mc) {
 /*----------------------------------------------------------------------------*/
 
 int mdbx_cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, MDBX_put_flags_t flags) {
+  /* @anchor: api-cursor-put-args-validation */
   if (unlikely(key == nullptr || data == nullptr))
     return LOG_IFERR(MDBX_EINVAL);
 
@@ -11851,6 +12881,7 @@ int mdbx_cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, MDBX_p
       return LOG_IFERR(rc);
   }
 
+  /* @anchor: api-cursor-reserve-incompatible */
   if (flags & MDBX_RESERVE) {
     if (unlikely(mc->tree->flags & (MDBX_DUPSORT | MDBX_REVERSEDUP | MDBX_INTEGERDUP | MDBX_DUPFIXED)))
       return LOG_IFERR(MDBX_INCOMPATIBLE);
@@ -11885,16 +12916,86 @@ __cold int mdbx_cursor_ignord(MDBX_cursor *mc) {
 
 /*----------------------------------------------------------------------------*/
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
 static MDBX_cursor *get_axe(MDBX_cursor *mc, cursor_couple_t *couple) {
   MDBX_cursor *axe = cursor_clone_complete(mc, couple);
   axe->next = axe->txn->cursors[cursor_dbi(axe)];
   axe->txn->cursors[cursor_dbi(axe)] = axe;
   return axe;
 }
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
+
+/* The admission of the cut APIs. Each action acts on the record of its own
+ * scope and is refused with MDBX_ENODATA when the cursor has none:
+ *
+ *  - the two record deletes of mdbx_cursor_bunch_delete() reach cursor_del()
+ *    unadmitted: it answers the edge states as mdbx_cursor_del() does, and
+ *    DELETE_WHOLE needs no record;
+ *  - the four *_CURRENT_MULTIVAL_BEFORE/AFTER_* need a value of the key
+ *    under the cursor (cut_position_current(mc, true));
+ *  - the four *_BEFORE/AFTER_* and both endpoints of
+ *    mdbx_cursor_delete_range() need the record of the table that
+ *    MDBX_GET_CURRENT answers (cut_position_current(mc, false)).
+ *
+ * The actions of the last two groups are cut by tree_cutoff_range(), which
+ * requires filled plain cursors: a deferred or eof state reaching it trips
+ * the invariant asserts of the assert-enabled builds and cuts wrong records
+ * on the release ones (issues <https://github.com/Mithril-mine/libmdbx-devel/issues/503>
+ * and <https://github.com/Mithril-mine/libmdbx-devel/issues/670>).
+ *
+ * The `of_a_key` argument tells the actions that act on a value of the key
+ * under the cursor: from the tail of a key whose values a delete consumed,
+ * MDBX_GET_CURRENT would answer a record of the next key, and those actions
+ * are refused rather than reach it; the actions on a record of the table
+ * take the record it answers. The cursor is positioned - the callers check
+ * that.
+ *
+ * Positions the cursor on the record that MDBX_GET_CURRENT answers: consumes
+ * the readable deferred states (z_after_delete, the tail-deleted mark of a
+ * DUPSORT inner with a following record, the eof-soft park on the last
+ * record) and answers MDBX_ENODATA for every state without such a record
+ * (poor/fresh, hollow after a failed exact seek, the hard end-of-data parks -
+ * past the end and on the record the deletions leave behind, the
+ * issue https://github.com/Mithril-mine/libmdbx-devel/issues/691 refused them
+ * like the rest of the eof zone - the DUPSORT tail without a following
+ * record). */
+static int cut_position_current(MDBX_cursor *mc, bool of_a_key) {
+  if (has_inner(mc) && unlikely(inner_tail_deleted(&mc->subcur->cursor)) && (of_a_key || cursor_on_last(mc)))
+    /* From the tail of the values of a key whose values a delete consumed,
+     * MDBX_GET_CURRENT answers a record of the next key: the actions on a
+     * value of the key are refused rather than reach that key; without a
+     * following record there is nothing to answer for the actions on a
+     * record of the table either. A refused cut changes no state. */
+    return MDBX_ENODATA;
+  /* `data` is not null on purpose: MDBX_GET_CURRENT returns early for a
+   * null one, before the refusals of the inner cursor of a DUPSORT table,
+   * and would admit its tail again. The cost is one read of the value: for
+   * a record with a large one, the header of its large page, which refuses
+   * the cut with the engine's code when it is bad. */
+  MDBX_val key, data;
+  const int rc = cursor_ops(mc, &key, &data, MDBX_GET_CURRENT);
+  if (unlikely(rc != MDBX_SUCCESS))
+    /* NOTFOUND (the past-the-end slot, the inner past the tail of its
+     * dupset) and ENODATA (hollow) mean "no record to act on", the
+     * documented bunch/delete_range refusal; the rest is propagated */
+    return (rc == MDBX_NOTFOUND || rc == MDBX_ENODATA) ? MDBX_ENODATA : rc;
+  /* GET_CURRENT succeeded, so the cursor stands on a real record and both
+   * eof flags drop unconditionally: a cursor GET_CURRENT reads through has
+   * no use for them, and one it refuses has returned above. The inner is
+   * checked for a position, since a poor inner carries z_eof_hard inside
+   * z_poor_mark. */
+  mc->flags &= ~(z_eof_soft | z_eof_hard);
+  if (has_inner(mc)) {
+    MDBX_cursor *const inner = &mc->subcur->cursor;
+    if (is_pointed(inner))
+      inner->flags &= ~(z_eof_soft | z_eof_hard);
+  }
+  cASSERT0(mc, is_filled(mc));
+  return MDBX_SUCCESS;
+}
 
 int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64_t *number_of_affected) {
+  if (number_of_affected)
+    *number_of_affected = 0;
+
   int rc = cursor_check_rw(mc);
   if (unlikely(rc != MDBX_SUCCESS))
     return LOG_IFERR(rc);
@@ -11902,18 +13003,13 @@ int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64
   if (unlikely((unsigned)action > MDBX_DELETE_WHOLE))
     return LOG_IFERR(MDBX_EINVAL);
 
-  if (unlikely(!is_pointed(mc) && action != MDBX_DELETE_WHOLE))
-    /* Refuse up front, before any clone/registration work: the axe-family
-     * paths would otherwise enter tree_cutoff_range() with the cloned
-     * stack of the unpositioned cursor against the repositioned original,
-     * tripping the invariant assert on assert-enabled builds (issue #503).
-     * MDBX_DELETE_WHOLE (tbl_purge) is position-independent and legal. */
+  /* Every action but DELETE_WHOLE acts on the record under the cursor; a
+   * cursor without one is refused as mdbx_cursor_del() refuses it. */
+  if (action != MDBX_DELETE_WHOLE && unlikely(!is_pointed(mc)))
     return LOG_IFERR(MDBX_ENODATA);
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
   cursor_couple_t couple;
   MDBX_cursor *axe = nullptr;
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
 
   const uint64_t save_items = mc->tree->items;
   switch (action) {
@@ -11930,9 +13026,11 @@ int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64
     rc = tbl_purge(mc);
     break;
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
   case MDBX_DELETE_CURRENT_MULTIVAL_BEFORE_EXCLUDING:
   case MDBX_DELETE_CURRENT_MULTIVAL_BEFORE_INCLUDING:
+    rc = cut_position_current(mc, true);
+    if (unlikely(rc != MDBX_SUCCESS))
+      break;
     axe = get_axe(mc, &couple);
     if (inner_pointed(axe)) {
       rc = inner_first(&axe->subcur->cursor, nullptr);
@@ -11942,31 +13040,32 @@ int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64
       }
     }
     rc = tree_cutoff_range(axe, mc, action == MDBX_DELETE_CURRENT_MULTIVAL_BEFORE_INCLUDING);
-#else
-  case MDBX_DELETE_CURRENT_MULTIVAL_BEFORE_INCLUDING:
-    rc = cursor_del(mc, 0);
-    __fallthrough /* fall through */;
-  case MDBX_DELETE_CURRENT_MULTIVAL_BEFORE_EXCLUDING:
-    while (rc == MDBX_SUCCESS) {
-      rc = outer_prev(mc, nullptr, nullptr, MDBX_PREV_DUP);
+    break;
+
+  case MDBX_DELETE_CURRENT_MULTIVAL_AFTER_EXCLUDING:
+  case MDBX_DELETE_CURRENT_MULTIVAL_AFTER_INCLUDING:
+    rc = cut_position_current(mc, true);
+    if (unlikely(rc != MDBX_SUCCESS))
+      break;
+    if (action == MDBX_DELETE_CURRENT_MULTIVAL_AFTER_EXCLUDING) {
+      rc = outer_next(mc, nullptr, nullptr, MDBX_NEXT_DUP);
       if (rc != MDBX_SUCCESS) {
+        /* Nothing follows the current value. The failed step leaves the
+         * cursor on the last value of the dupset marked z_eof_hard, the
+         * internal state that cursor_ops() clears after every failed
+         * next-op. Left in place, the mark made the next mdbx_cursor_del()
+         * refuse with MDBX_ENODATA and MDBX_PREV answer the current value
+         * again, instead of the one before it (the class of
+         * https://github.com/Mithril-mine/libmdbx-devel/issues/707, here
+         * https://github.com/Mithril-mine/libmdbx-devel/issues/814). The
+         * cursor stays on its record with z_eof_soft, as MDBX_LAST_DUP
+         * leaves it. The same after the MDBX_NEXT step of
+         * DELETE_AFTER_EXCLUDING below. */
+        eof_hard_clear(mc);
         rc = (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
         break;
       }
-      rc = cursor_del(mc, 0);
     }
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
-    break;
-
-#if MDBX_ENABLE_BUNCHES_REMOVAL
-  case MDBX_DELETE_CURRENT_MULTIVAL_AFTER_EXCLUDING:
-    rc = outer_next(mc, nullptr, nullptr, MDBX_NEXT_DUP);
-    if (rc != MDBX_SUCCESS) {
-      rc = (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
-      break;
-    }
-    __fallthrough /* fall through */;
-  case MDBX_DELETE_CURRENT_MULTIVAL_AFTER_INCLUDING:
     axe = get_axe(mc, &couple);
     if (inner_pointed(mc)) {
       rc = inner_last(&mc->subcur->cursor, nullptr);
@@ -11976,27 +13075,13 @@ int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64
       }
     }
     rc = tree_cutoff_range(axe, mc, true);
-#else
-  case MDBX_DELETE_CURRENT_MULTIVAL_AFTER_INCLUDING:
-    rc = cursor_del(mc, 0);
-    __fallthrough /* fall through */;
-  case MDBX_DELETE_CURRENT_MULTIVAL_AFTER_EXCLUDING:
-    while (rc == MDBX_SUCCESS) {
-      rc = outer_next(mc, nullptr, nullptr, MDBX_NEXT_DUP);
-      eof_hard_clear(mc);
-      eof_hard_clear(&((cursor_couple_t *)mc)->inner.cursor);
-      if (rc != MDBX_SUCCESS) {
-        rc = (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
-        break;
-      }
-      rc = cursor_del(mc, 0);
-    }
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
     break;
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
   case MDBX_DELETE_BEFORE_INCLUDING:
   case MDBX_DELETE_BEFORE_EXCLUDING:
+    rc = cut_position_current(mc, false);
+    if (unlikely(rc != MDBX_SUCCESS))
+      break;
     axe = get_axe(mc, &couple);
     /* move mc to the begin of range for deletion */
     rc = outer_first(axe, nullptr, nullptr);
@@ -12005,31 +13090,21 @@ int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64
       break;
     }
     rc = tree_cutoff_range(axe, mc, action == MDBX_DELETE_BEFORE_INCLUDING);
-#else
-  case MDBX_DELETE_BEFORE_INCLUDING:
-    rc = cursor_del(mc, 0);
-    __fallthrough /* fall through */;
-  case MDBX_DELETE_BEFORE_EXCLUDING:
-    while (rc == MDBX_SUCCESS) {
-      rc = outer_prev(mc, nullptr, nullptr, MDBX_PREV);
+    break;
+
+  case MDBX_DELETE_AFTER_EXCLUDING:
+  case MDBX_DELETE_AFTER_INCLUDING:
+    rc = cut_position_current(mc, false);
+    if (unlikely(rc != MDBX_SUCCESS))
+      break;
+    if (action == MDBX_DELETE_AFTER_EXCLUDING) {
+      rc = outer_next(mc, nullptr, nullptr, MDBX_NEXT);
       if (rc != MDBX_SUCCESS) {
+        eof_hard_clear(mc);
         rc = (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
         break;
       }
-      rc = cursor_del(mc, 0);
     }
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
-    break;
-
-#if MDBX_ENABLE_BUNCHES_REMOVAL
-  case MDBX_DELETE_AFTER_EXCLUDING:
-    rc = outer_next(mc, nullptr, nullptr, MDBX_NEXT);
-    if (rc != MDBX_SUCCESS) {
-      rc = (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
-      break;
-    }
-    __fallthrough /* fall through */;
-  case MDBX_DELETE_AFTER_INCLUDING:
     axe = get_axe(mc, &couple);
     /* move mc to the end of range for deletion */
     rc = outer_last(mc, nullptr, nullptr);
@@ -12038,30 +13113,20 @@ int mdbx_cursor_bunch_delete(MDBX_cursor *mc, MDBX_bunch_action_t action, uint64
       break;
     }
     rc = tree_cutoff_range(axe, mc, true);
-#else
-  case MDBX_DELETE_AFTER_INCLUDING:
-    rc = cursor_del(mc, 0);
-    __fallthrough /* fall through */;
-  case MDBX_DELETE_AFTER_EXCLUDING:
-    while (rc == MDBX_SUCCESS) {
-      rc = outer_next(mc, nullptr, nullptr, MDBX_NEXT);
-      eof_hard_clear(mc);
-      eof_hard_clear(&((cursor_couple_t *)mc)->inner.cursor);
-      if (rc != MDBX_SUCCESS) {
-        rc = (rc == MDBX_NOTFOUND) ? MDBX_SUCCESS : rc;
-        break;
-      }
-      rc = cursor_del(mc, 0);
-    }
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
     break;
   }
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
   if (axe)
     /* No another cursors could be inserted after the axe, so we can just update the head. */
     axe->txn->cursors[cursor_dbi(axe)] = axe->next;
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
+  if (unlikely(MDBX_IS_ERROR(rc) && save_items != mc->tree->items))
+    /* A cut cannot be undone once a record is deleted, so the transaction
+     * must not be committed. The count of the table follows every deletion
+     * of the cut (INV-CUT-COUNT of docs/engineering/libmdbx-invariants.md),
+     * so an error that returns with the count changed has deleted a record.
+     * The range actions are marked by tree_cutoff_range(), which compares
+     * the same way; here it is for the two actions of cursor_del(). */
+    mc->txn->flags |= MDBX_TXN_ERROR;
   if (number_of_affected)
     *number_of_affected = save_items - mc->tree->items;
 
@@ -12093,6 +13158,31 @@ int mdbx_cursor_delete_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_incl
 
   if (begin && end && unlikely(!cursor_check_samedbi(begin, end)))
     return LOG_IFERR(MDBX_EINVAL);
+
+  /* Both endpoints are admitted before either one is consumed. The
+   * admission (cut_position_current()) moves a cursor in a deferred state
+   * onto the record MDBX_GET_CURRENT answers, and a refused cut must change
+   * no position of the caller's cursors: so each one is tried on a clone,
+   * and the caller's cursors are consumed only when both have a record. */
+  if (begin && end) {
+    cursor_couple_t probe;
+    rc = cut_position_current(cursor_clone_complete(begin, &probe), false);
+    if (unlikely(rc != MDBX_SUCCESS))
+      return LOG_IFERR(rc);
+    rc = cut_position_current(cursor_clone_complete(end, &probe), false);
+    if (unlikely(rc != MDBX_SUCCESS))
+      return LOG_IFERR(rc);
+  }
+  if (begin) {
+    rc = cut_position_current(begin, false);
+    if (unlikely(rc != MDBX_SUCCESS))
+      return LOG_IFERR(rc);
+  }
+  if (end) {
+    rc = cut_position_current(end, false);
+    if (unlikely(rc != MDBX_SUCCESS))
+      return LOG_IFERR(rc);
+  }
 
   cursor_couple_t couple;
   if (!begin) {
@@ -12395,8 +13485,13 @@ __cold int mdbx_drop(MDBX_txn *txn, MDBX_dbi dbi, bool del) {
       if (likely(rc == MDBX_SUCCESS)) {
         tASSERT0(txn, txn->dbi_state[MAIN_DBI] & DBI_DIRTY);
         tASSERT0(txn, txn->flags & MDBX_TXN_DIRTY);
-        if ((txn->dbi_state[dbi] & (DBI_CREAT | DBI_FRESH)) == 0) {
-          /* postpone closing until txn commit */
+        if ((txn->dbi_state[dbi] & DBI_CREAT) == 0) {
+          /* Откладываем закрытие слота до завершения транзакции: хэндл,
+           * существовавший (или появившийся клоном) до начала транзакции,
+           * виден другим транзакциям, и удаление таблицы становится для них
+           * видимым лишь коммитом. DBI_FRESH здесь не препятствие: клон-открытие
+           * выделяет слот, но таблица существовала и до транзакции
+           * (https://github.com/Mithril-mine/libmdbx-devel/issues/1003). */
           txn->dbi_state[dbi] = DBI_SLAIN | DBI_LINDO;
           return rc;
         }
@@ -12540,6 +13635,44 @@ int mdbx_dbi_flags_ex(const MDBX_txn *txn, MDBX_dbi dbi, unsigned *flags, unsign
     *flags = 0;
     *state = 0;
     return LOG_IFERR(rc);
+  }
+
+  if (unlikely(txn->dbi_state[dbi] & DBI_STALE)) {
+    /* A stale handle's cached record is not from this transaction's snapshot, so the answer depends
+     * on whether the snapshot has the table's record at all. When it has not (the table was created
+     * after the snapshot began, or is gone from it), the flags of a table that this snapshot does
+     * not have must not be reported - MDBX_NOTFOUND, the same answer as mdbx_dbi_stat() gives
+     * (issue https://github.com/Mithril-mine/libmdbx-devel/issues/630). When the record is present
+     * (the table was dropped and re-created, the snapshot keeps the old incarnation), the
+     * MDBX_SUCCESS + DBI_STALE answer is kept exactly as this function answered before the lookup
+     * existed: the state bit is the sanctioned way to learn that the handle is stale, and the flags
+     * reported are the handle-bind cache's. The lookup writes no cached record, no handle state and
+     * no handle slot: txn->dbs[dbi] is saved before tbl_fetch() and restored after it on every
+     * outcome (the fetch stores the fetched record into the cache before its own height validation,
+     * hence the unconditional restore); like any page read it bumps the page-get counter
+     * (txn->ops_pget) and, on a corrupt page, marks the transaction failed (MDBX_TXN_ERROR). Writing
+     * the snapshot's incarnation into the cache would discharge the guards of the later operations:
+     * get/put/del/cursor/stat/sequence/rename would serve the snapshot's incarnation under this
+     * handle's comparators and limits where they must answer MDBX_INCOMPATIBLE for a table dropped
+     * and re-created with other flags, and dbi_bind()'s invariant would fail on a subsequent
+     * mdbx_dbi_open(). DBI_STALE stays set and the handle is not marked gone: this function keeps
+     * reporting the snapshot's incarnation even under MDBX_DB_ACCEDE, but the reported flags are
+     * the handle-bind cache's only - an open (mdbx_dbi_open()) of a snapshot whose flags differ
+     * from the registry's is refused with MDBX_INCOMPATIBLE regardless of MDBX_DB_ACCEDE (the
+     * dropped-table-recreate-honest-binding lemma of docs/engineering/libmdbx-invariants.md).
+     * Cost: one MAIN_DBI search on every call over a stale handle - DBI_STALE is not cleared
+     * here, so repeated calls repeat the search; the first-touch cost class the neighbours
+     * (mdbx_dbi_stat()) already pay on the stale path; zero when the handle is not stale. */
+    /* @anchor: dbi-flags-ex-absent-notfound */
+    const tree_t bind_cache = txn->dbs[dbi];
+    cursor_couple_t couple;
+    rc = tbl_fetch((MDBX_txn *)txn, &couple.outer, dbi, &txn->env->kvs[dbi].name, txn->dbs[dbi].flags | MDBX_DB_ACCEDE);
+    txn->dbs[dbi] = bind_cache;
+    if (unlikely(rc != MDBX_SUCCESS)) {
+      *flags = 0;
+      *state = 0;
+      return LOG_IFERR(rc);
+    }
   }
 
   *flags = txn->dbs[dbi].flags & DB_PERSISTENT_FLAGS;
@@ -12900,7 +14033,7 @@ __cold int mdbx_env_create(MDBX_env **penv) {
 
 #if MDBX_LOCKING > MDBX_LOCKING_SYSV
   lck_t *const stub = lckless_stub(env);
-  rc = lck_ipclock_stubinit(&stub->wrt_lock);
+  rc = lck_ipclock_stubinit(env, &stub->wrt_lock);
 #endif /* MDBX_LOCKING */
   if (unlikely(rc != MDBX_SUCCESS)) {
     osal_fastmutex_destroy(&env->remap_lock);
@@ -13004,6 +14137,37 @@ __cold static int env_delete_file(const pathchar_t *pathname, bool wait) {
   return err;
 }
 
+/* Refuses the deletion when a registered environment of this process works on
+ * the same data file: forms the data-file identity by the pathname stat the
+ * same way the lck refusal does, looks the siblings up under rthc_lock() and
+ * answers MDBX_BUSY. The lookup conservatively includes an environment that
+ * has not published its lck descriptor yet - refusing is safer than removing
+ * under it; a failed query fails the deletion with the query's error; an
+ * absent data file has no identity, the written one is dropped with the
+ * absence and the lookup is skipped. Runs under lck_classic_locks() only, as
+ * the lck refusal it shares the family with. The answer is a snapshot, not a
+ * barrier: the residual windows of the class are named by the lemma
+ * lck-dxb-classic-restore (docs/engineering/libmdbx-invariants.md). */
+__cold static int env_delete_dxb_sibling_refusal(MDBX_env *const dummy_env) {
+  int dxb_fileid_err = osal_fileid_by_path(dummy_env->pathname.dxb, &dummy_env->dxb_fileid);
+  if (unlikely(dxb_fileid_err != MDBX_SUCCESS)) {
+    if (osal_is_pathname_absent_error(dxb_fileid_err)) {
+      /* No identity keys no refusal, as with the lck-file's absence. */
+      dummy_env->dxb_fileid.a = dummy_env->dxb_fileid.b = 0;
+    } else {
+      ERROR("stat(%s), err %d", "DXB", dxb_fileid_err);
+      return dxb_fileid_err;
+    }
+  } else {
+    rthc_lock();
+    const bool dxb_sibling = rthc_sibling_find_by_dxb(dummy_env, nullptr) != nullptr;
+    rthc_unlock();
+    if (dxb_sibling)
+      return MDBX_BUSY;
+  }
+  return MDBX_SUCCESS;
+}
+
 __cold int mdbx_env_delete(const char *pathname, MDBX_env_delete_mode_t mode) {
 #if IS_WINDOWS
   wchar_t *pathnameW = nullptr;
@@ -13056,12 +14220,129 @@ __cold int mdbx_env_deleteW(const wchar_t *pathname, MDBX_env_delete_mode_t mode
   }
   if (likely(err == MDBX_SUCCESS)) {
     mdbx_filehandle_t lck_handle = INVALID_HANDLE_VALUE, dxb_handle = INVALID_HANDLE_VALUE;
-    bool dxb_absent = false, lck_absent = false;
     if (mode > MDBX_ENV_JUST_DELETE) {
-      err = osal_openfile(MDBX_OPEN_DELETE, dummy_env, dummy_env->pathname.dxb, &dxb_handle, 0);
-      err = osal_is_pathname_absent_error(err) ? MDBX_SUCCESS : err;
+      /* @anchor: env-delete-classic-sibling-refusal */
+      if (lck_classic_locks()) {
+        /* An environment of this process open on the database hides from the
+         * whole-file lock below under the classic per-process locks: a process
+         * never conflicts with its own locks, and the removal would go on
+         * under the open environment, taking away the files it works on. The
+         * deletion looks the environment up by the identity of the lck-file
+         * and answers MDBX_BUSY, at once in both modes - under the
+         * per-descriptor locks and on Windows the whole-file lock answers the
+         * same by its own conflict, and nothing is queried there: at once for
+         * MDBX_ENV_ENSURE_UNUSED, after the wait for MDBX_ENV_WAIT_FOR_UNUSED.
+         *
+         * The identity is formed by the pathname stat before any descriptor of
+         * the lck-file is opened, as an open forms its own (env_open(),
+         * src/env.c): closing any descriptor of the file drops all the classic
+         * locks of the process on it, so a refused deletion opens none and
+         * touches nothing of a live sibling. The same identity keys the restore
+         * at the close below, for a sibling registering while the deletion
+         * goes on; a lck-file replaced in between leaves it stale - the class
+         * lck_setup() names for the pending identity of an open. A failed
+         * query fails the deletion: nothing is found out about the siblings,
+         * so nothing may be removed. An absent lck-file has no identity and
+         * holds no locks: the lookup is skipped. The answer of the lookup is a
+         * snapshot, not a barrier (lck_inprocess_sibling(), src/lck.h): any
+         * open that has registered but not published its lck descriptor yet
+         * is not seen either, and the deletion goes on under it, as the
+         * contract there states. The refusal keys on the data file's
+         * identity as well - the single gate below, after the window's
+         * re-check: a without-lck environment has no lck identity at all,
+         * and under the classic locks its whole-file lock of the data file
+         * is no protection - a process never conflicts with its own
+         * locks. */
+        int fileid_err = osal_fileid_by_path(dummy_env->pathname.lck, &dummy_env->lck_fileid);
+        /* Test-only fault site: inject the failure of the identity query,
+         * failing the deletion before anything is opened or removed. */
+        MPROBE_FAULT(lck_delete_fileid_err, fileid_err);
+        if (unlikely(fileid_err != MDBX_SUCCESS)) {
+          if (osal_is_pathname_absent_error(fileid_err)) {
+            /* The written identity is dropped with the absence, so an
+             * injected absence reaches the window below - the pin's way
+             * into it. */
+            dummy_env->lck_fileid.a = dummy_env->lck_fileid.b = 0;
+          } else {
+            ERROR("stat(%s), err %d", "LCK", fileid_err);
+            err = fileid_err;
+          }
+        } else if (lck_inprocess_sibling(dummy_env))
+          err = MDBX_BUSY;
+      }
       if (err == MDBX_SUCCESS) {
         err = osal_openfile(MDBX_OPEN_DELETE, dummy_env, dummy_env->pathname.lck, &lck_handle, 0);
+        err = osal_is_pathname_absent_error(err) ? MDBX_SUCCESS : err;
+      }
+      /* The kind is re-read here, fresh, as at every gate of this deletion:
+       * the first gate's read can predate the OFD-to-classic downgrade of the
+       * one-shot word, and a stale "not classic" there skipped the
+       * stat-keyed lookup leaving the lck identity unformed - exactly this
+       * block's condition. The re-read after the lck-file's open takes the
+       * refusal over in that case, and every gate below keys on a word read
+       * at its own point of decision - no cached value carries a stale "not
+       * classic" past the downgrade.
+       *
+       * The lck-file appeared after the stat saw it absent: the refusal above
+       * keyed nothing, and a sibling registering in this window would be
+       * removed under, with its byte dropped at the close and nobody to take
+       * it back. The identity is taken from the descriptor, keying the
+       * refusal re-check below and the restore at the close the same way; a
+       * failure of the query fails the deletion, as the stat's one above.
+       * The window is a race of the two syscalls of this one call; the pin
+       * reaches it through an injected absence of the stat (the absent-stat
+       * case of the unit). The residual of this query failing - the close
+       * then drops a live sibling's byte with no key to take it back - is
+       * stated with the other close-windows in
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/869. */
+      if (err == MDBX_SUCCESS && lck_handle != INVALID_HANDLE_VALUE && lck_classic_locks() &&
+          !osal_fileid_is_set(&dummy_env->lck_fileid)) {
+        int fileid_err = osal_fileid_by_fd(lck_handle, &dummy_env->lck_fileid);
+        /* Test-only fault site: inject the failure of the descriptor's
+         * identity query in the window above. */
+        MPROBE_FAULT(lck_delete_fileid_fd_err, fileid_err);
+        if (unlikely(fileid_err != MDBX_SUCCESS)) {
+          /* The written identity is dropped with the failure, as the
+           * absent-stat branch above drops its one: a genuine failure of the
+           * query writes nothing and leaves no key, and the injection - the
+           * real query has already written on its way to the injected error -
+           * must reproduce the same state, not leave the close below a key to
+           * restore by instead of reaching the residual named above. */
+          dummy_env->lck_fileid.a = dummy_env->lck_fileid.b = 0;
+          ERROR("fstat(%s), err %d", "LCK", fileid_err);
+          err = fileid_err;
+        } else if (lck_inprocess_sibling(dummy_env))
+          err = MDBX_BUSY;
+      }
+      /* @anchor: env-delete-dxb-classic-sibling-refusal */
+      if (err == MDBX_SUCCESS && lck_classic_locks()) {
+        /* The refusal keyed on the data file's identity, one gate for every
+         * path of the deletion: the lck stat keyed its sibling or keyed
+         * nothing (absent), the lck descriptor opened or its absence was
+         * swallowed, and the window's re-check above did its part - whatever
+         * got this far, the registered siblings the lck key cannot see are
+         * still to be refused. The classic kind is read fresh here too, as
+         * at the gates above: this one keys on the word at its own point of
+         * decision, the last one before the removal. A without-lck
+         * environment has no lck identity at all, and under the classic
+         * locks its whole-file lock of the data file is no protection - a
+         * process never conflicts with its own locks; a sibling whose
+         * lck-file was removed from the filesystem is reached by the same
+         * key, the lck-side machines having keyed nothing there. The gate
+         * runs before the deletion's own dxb descriptor is opened: on a
+         * refusal that descriptor is never opened, so the close that drops
+         * no sibling's data-file lock is the only one. A refusal here closes
+         * the lck descriptor through the restoring close
+         * (@anchor:env-delete-lck-close-restore): a sibling with a published
+         * descriptor has its lck-file bytes taken back, and a without-lck
+         * one holds no lck-file locks to restore. */
+        err = env_delete_dxb_sibling_refusal(dummy_env);
+      }
+      if (err == MDBX_SUCCESS) {
+        /* The dxb descriptor stands behind the refusals above: on a refused
+         * deletion it is never opened, so its close drops no sibling's
+         * data-file lock and nothing of the environment is touched at all. */
+        err = osal_openfile(MDBX_OPEN_DELETE, dummy_env, dummy_env->pathname.dxb, &dxb_handle, 0);
         err = osal_is_pathname_absent_error(err) ? MDBX_SUCCESS : err;
       }
       if (err == MDBX_SUCCESS && lck_handle != INVALID_HANDLE_VALUE)
@@ -13070,7 +14351,13 @@ __cold int mdbx_env_deleteW(const wchar_t *pathname, MDBX_env_delete_mode_t mode
         err = osal_lockfile(dxb_handle, mode == MDBX_ENV_WAIT_FOR_UNUSED);
     }
 
-    if (err == MDBX_SUCCESS && !dxb_absent) {
+    /* No presence pre-check for either file: each removal answers its own
+     * absence right here (the swallowed pathname-absent error below), so a
+     * pre-check would carry no behaviour - the never-set dxb_absent/lck_absent
+     * flags of https://github.com/Mithril-mine/libmdbx-devel/issues/981 had
+     * none, and the removal of an absent file created in the window is the
+     * safer leg. */
+    if (err == MDBX_SUCCESS) {
       err = env_delete_file(dummy_env->pathname.dxb, mode == MDBX_ENV_WAIT_FOR_UNUSED);
       if (err == MDBX_SUCCESS)
         rc = MDBX_SUCCESS;
@@ -13078,7 +14365,7 @@ __cold int mdbx_env_deleteW(const wchar_t *pathname, MDBX_env_delete_mode_t mode
         err = osal_is_pathname_absent_error(err) ? MDBX_SUCCESS : err;
     }
 
-    if (err == MDBX_SUCCESS && !lck_absent) {
+    if (err == MDBX_SUCCESS) {
       err = env_delete_file(dummy_env->pathname.lck, mode == MDBX_ENV_WAIT_FOR_UNUSED);
       if (err == MDBX_SUCCESS)
         rc = MDBX_SUCCESS;
@@ -13090,8 +14377,17 @@ __cold int mdbx_env_deleteW(const wchar_t *pathname, MDBX_env_delete_mode_t mode
      * removed file stays "delete pending", and so in the directory, while a handle to it is open. */
     if (dxb_handle != INVALID_HANDLE_VALUE)
       osal_closefile(dxb_handle);
-    if (lck_handle != INVALID_HANDLE_VALUE)
-      osal_closefile(lck_handle);
+    if (lck_handle != INVALID_HANDLE_VALUE) {
+      /* The close drops all the classic locks of the process on the lck-file,
+       * an in-process sibling's among them (the per-process lock rule). The
+       * descriptor is opened after the stat-keyed refusals - a deletion
+       * refused later, by the race window's re-check or by the whole-file
+       * lock's conflict with another process, closes it here all the same;
+       * a sibling registering after the lookups above is found by the same
+       * identity, and its bytes are taken back, the liveness one first. */
+      /* @anchor: env-delete-lck-close-restore */
+      lck_closefile_restoring_sibling(dummy_env, lck_handle);
+    }
 
     if (err == MDBX_SUCCESS && !(dummy_env->flags & MDBX_NOSUBDIR) &&
         (/* pathname != "." */ pathname[0] != '.' || pathname[1] != 0) &&
@@ -13468,6 +14764,7 @@ __must_check_result static int env_info_snap(const MDBX_env *env, const MDBX_txn
 
   const lck_t *const lck = env->lck;
   out->mi_maxreaders = env->max_readers;
+  /* @anchor: env-info-snap-numreaders-placeholder */
   out->mi_numreaders = env->lck_mmap.lck ? (uint32_t)rdt_count(env, lck) : INT32_MAX;
   out->mi_dxb_pagesize = env->ps;
 
@@ -13613,6 +14910,36 @@ __cold int mdbx_preopen_snapinfo_exW(const pathchar_t *pathname, const MDBX_preo
   if (unlikely(rc != MDBX_SUCCESS))
     goto bailout;
   rc = osal_openfile(MDBX_OPEN_DXB_READ, &env, env.pathname.dxb, &env.lazy_fd, 0);
+  if (unlikely(rc != MDBX_SUCCESS))
+    goto bailout;
+  /* The dxb-file identity, the way env_open() forms it right after the same
+   * open (src/env.c), formed unconditionally - not behind the plain read of
+   * the one-shot word (lck_classic_chosen(), no choice made): that read and
+   * the bailout's close of this descriptor are not atomic, and in between
+   * another thread of the process may choose the classic kind (the first
+   * seize under the legacy flag, the runtime OFD-to-classic downgrade of the
+   * choice's word) and take the dxb locks - then the kind gate of the
+   * neighbor search in rthc_drown() (src/rthc.c) answers "classic" with the
+   * identity unset: no key for the search, and lck_destroy()'s loop runs
+   * without a neighbor - the holders' classic locks are dropped with no
+   * restore and no marking. The stack environment is registered nowhere, but
+   * its bailout closes this descriptor through env_close() -> rthc_remove()
+   * -> rthc_drown() -> lck_destroy(), and under the classic locks that close
+   * drops all the per-process locks the process holds on the data file - the
+   * live environments' ones included. The cost of forming the identity
+   * always is one fstat-class call on the preopen's cold path. The identity
+   * is what keys the neighbor search of rthc_drown(), gated by
+   * lck_classic_chosen() there: under the per-descriptor locks and on
+   * Windows the gate answers "not classic" and the successful inspection
+   * stays a pure read. A failed query fails the inspection like any other
+   * error of it; the residual is its bailout: the descriptor is closed with
+   * the identity unset, the neighbor search keys on nothing and the holders'
+   * classic locks are dropped with no restore - the same class at the twin
+   * query of env_open() (src/env.c), whose failure aborts the open the same
+   * way; no key without the identity exists, so the residual stays named,
+   * not repaired. */
+  /* @anchor: preopen-dxb-fileid-neighbor-restore */
+  rc = osal_fileid_by_fd(env.lazy_fd, &env.dxb_fileid);
   if (unlikely(rc != MDBX_SUCCESS))
     goto bailout;
 
@@ -14372,6 +15699,9 @@ __cold int mdbx_env_defrag(MDBX_env *env, size_t defrag_atleast, size_t time_atl
     return LOG_IFERR(MDBX_EACCESS);
 
   dfc_t dfc;
+  /* The one clock read of the walk's exit, shared by the naming, the notification and the report; zero until the
+   * exit - the earlier-ending paths leave the report reading the clock itself. */
+  uint64_t now = 0;
   MDBX_txn *txn = env_owned_wrtxn(env);
   if (txn) {
     rc = check_txn_rw(txn, MDBX_TXN_BLOCKED);
@@ -14517,11 +15847,11 @@ __cold int mdbx_env_defrag(MDBX_env *env, size_t defrag_atleast, size_t time_atl
      * делает остановку по лимиту граничной между циклами и сохраняет
      * промежуточный результат через чекпоинт каждого цикла. */
     if (dfc.batch_adaptive && dfc.cycle != 0) {
-      const uint64_t now = osal_monotime();
-      const uint64_t cycle_spent = now - dfc.cycle_started_timestamp;
-      if (cycle_spent && dfc.wallclock_detent > now) {
+      const uint64_t checkpoint_now = osal_monotime();
+      const uint64_t cycle_spent = checkpoint_now - dfc.cycle_started_timestamp;
+      if (cycle_spent && dfc.wallclock_detent > checkpoint_now) {
         /* aim: a cycle takes about 1/8 of the remaining time budget */
-        const uint64_t remaining = dfc.wallclock_detent - now;
+        const uint64_t remaining = dfc.wallclock_detent - checkpoint_now;
         uint64_t target;
         if (cycle_spent > (remaining >> 3))
           target = dfc.move_batch_size >> 1;
@@ -14592,16 +15922,28 @@ __cold int mdbx_env_defrag(MDBX_env *env, size_t defrag_atleast, size_t time_atl
                    txn_shrink_allowed | (was_dirty ? MDBX_TXN_DIRTY : 0u);
   }
 
+  /* The walk's exit names what the spent time reports: the last cycle may cross the time limit after its last
+   * checkpoint - the structural bailout, the accepted residual, the laggard reader and an error alike - and the
+   * reached limit is named however the walk ends, over the reasons named before
+   * (https://github.com/Mithril-mine/libmdbx-devel/issues/697). The naming, the exit's notification and the report
+   * share the one clock read made here, after the final commit - the last operation that spends time, whose latency
+   * the naming must cover - and while the transaction is alive, so the `enough` arm sees the geometry the commit has
+   * advanced; the defrag_init bailout alone is exempt, for it names nothing and leaves the report its own clock read.
+   * The state-alone checks run once and give no notification of their own: the progress callback fires no more often
+   * than before. */
+  now = osal_monotime();
+  defrag_name_limits(&dfc, now);
+
   if (txn && txn->userctx == &dfc) {
     int err = txn_basal_end(txn, true);
     dfc.txn = txn = nullptr;
     rc = (err != MDBX_SUCCESS && !MDBX_IS_ERROR(rc)) ? err : rc;
   }
 
-  defrag_milestone(&dfc);
+  defrag_milestone(&dfc, now);
 
 bailout:
-  defrag_result(&dfc, result, 0);
+  defrag_result(&dfc, result, now);
   if (result)
     result->pages_moved = dfc.total_pages_moved;
 
@@ -17250,6 +18592,12 @@ int mdbx_txn_amend(MDBX_txn *rtxn, MDBX_txn **ptxn, MDBX_txn_flags_t flags, void
   if (unlikely(rc != MDBX_SUCCESS))
     return LOG_IFERR(rc);
 
+  /* a read-only environment has no basal transaction to amend into, refuse
+   * before the park and the lock, as mdbx_txn_lock() does (issue
+   * <https://github.com/Mithril-mine/libmdbx-devel/issues/694>) */
+  if (unlikely(env->flags & MDBX_RDONLY))
+    return LOG_IFERR(MDBX_EACCESS);
+
   if (unlikely((rtxn->flags & txn_ro_flat) == 0))
     return LOG_IFERR(MDBX_BAD_TXN);
 
@@ -17294,6 +18642,12 @@ int mdbx_txn_amend(MDBX_txn *rtxn, MDBX_txn **ptxn, MDBX_txn_flags_t flags, void
   if (!F_ISSET(flags, MDBX_TXN_RDONLY_PREPARE))
     txn_ro_free(rtxn);
   env->basal_txn->userctx = context;
+  /* the basal transaction is created zeroed and each of its starts must set the signature itself, as
+   * mdbx_txn_begin_ex() and mdbx_gc_defrag() do: without it the returned handle answers MDBX_EBADSIGN
+   * on every call and keeps the write lock until the environment is closed. The end+restart twin
+   * txn_basal_checkpoint() (src/txn-basal.c) needs no store of its own: it resumes the same object and
+   * the basal handle's signature is nowhere reset */
+  env->basal_txn->signature = txn_signature;
   *ptxn = env->basal_txn;
   return MDBX_SUCCESS;
 }
@@ -17599,6 +18953,7 @@ int mdbx_put(MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val *key, MDBX_val *data, M
             txn->cursors[dbi] = cx.outer.next;
             return LOG_IFERR(MDBX_BAD_VALSIZE);
           }
+          /* @anchor: api-put-current-alldups-decode */
           flags -= MDBX_CURRENT;
           rc = cursor_del(&cx.outer, MDBX_ALLDUPS);
         }
@@ -19178,10 +20533,9 @@ __cold int chk_tree(MDBX_chk_scope_t *const scope) {
   /* always skip key ordering checking
    * to avoid MDBX_CORRUPTED in case custom comparators were used */
   usr->result.processed_pages = NUM_METAS;
-  /* Keep the pre-#82 `chk` behavior: it has its own loop/dup detection and
-   * must inspect reconverging or cyclic trees whole (a future solver will try
-   * to salvage the conflicting branch) instead of failing at the first
-   * revisit, so the walk revisit guard is disabled here. */
+  /* Keep the `chk` behavior from before https://github.com/Mithril-mine/libmdbx-devel/issues/82: it has its own
+   * loop/dup detection and must inspect reconverging or cyclic trees whole (a future solver will try to salvage the
+   * conflicting branch) instead of failing at the first revisit, so the walk revisit guard is disabled here. */
   int err = walk_pages(txn, chk_pgvisitor, scope, dont_check_keys_ordering | dont_check_revisit);
   if (err != MDBX_SUCCESS) {
     chk_error_rc(scope, err, "walk_pages");
@@ -19841,18 +21195,17 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION size_t bytes_ceil2os_pgno(const MDB
 
 /* the size_t form; the 64-bit twin pgno_ceil2os_bytes64() below serves the
  * geometry-from-db formation, whose over-envelope products would wrap in
- * this size_t arithmetic (issue #636). */
+ * this size_t arithmetic (issue https://github.com/Mithril-mine/libmdbx-devel/issues/636). */
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION size_t pgno_ceil2os_bytes(const MDBX_env *env, size_t pgno) {
   const size_t sys_unit =
       MDBX_ROUNDING_TO_ALLOCATION_GRANULARITY ? globals.sys_allocation_granularity : globals.sys_pagesize;
   return ceil_powerof2(pgno2bytes(env, pgno), sys_unit);
 }
 
-/* the 64-bit twin of pgno_ceil2os_bytes() above (issue #636): takes the
- * page-count-by-pagesize product in bytes, for the geometry-from-db products
- * are formed in 64 bits and ceil'ed through the twin - the size_t arithmetic
- * of the original would wrap exactly the over-envelope products being
- * checked against the host envelope. */
+/* the 64-bit twin of pgno_ceil2os_bytes() above (issue https://github.com/Mithril-mine/libmdbx-devel/issues/636): takes
+ * the page-count-by-pagesize product in bytes, for the geometry-from-db products are formed in 64 bits and ceil'ed
+ * through the twin - the size_t arithmetic of the original would wrap exactly the over-envelope products being checked
+ * against the host envelope. */
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION uint64_t pgno_ceil2os_bytes64(uint64_t bytes) {
   const uint64_t sys_unit =
       MDBX_ROUNDING_TO_ALLOCATION_GRANULARITY ? globals.sys_allocation_granularity : globals.sys_pagesize;
@@ -20139,6 +21492,26 @@ NONINLINE_OLDAPI_COMPARATOR(cmp_uint_align2)
 NONINLINE_OLDAPI_COMPARATOR(cmp_uint_align4)
 #endif
 
+/* A failed audit validation of a mutating cursor operation marks the transaction as failed,
+ * whether the operation's change was already applied or not: the internal inconsistency the
+ * validation detected is itself the reason to refuse the transaction, and a caller that ignores
+ * the returned error must not keep the change (or the partially done one) committable. The exits
+ * that return without marking found nothing and changed nothing, or deliberately pass a failure
+ * through from a call that marks its own; the fix_parent stack-limit exit below is the
+ * non-validation exit that marks after its own change. The other unmarked exits after a change
+ * are the deliberate no-spoil pass-throughs of the re-seek that follows a put's own deletion
+ * (@anchor:cursor-put-current-deletion-no-spoil, below): a bad page has already spoiled the
+ * transaction where page_get() found it (@anchor:page-get-leaf-txn-error), while a leaf of a
+ * wrong type (check_leaf_type, @anchor:cursor-seek-leaf-type-check) does not spoil it - the
+ * difference between the legs is a known divergence, not a contract, and whether these places
+ * should mark too is the owner's open decision (docs/engineering/cursor-mechanics.md,
+ * "З9 - После собственного удаления put ищет ключ заново").
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/757 */
+__cold static int cursor_validate_failed(MDBX_cursor *mc, int rc) {
+  mc->txn->flags |= MDBX_TXN_ERROR;
+  return rc;
+}
+
 __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsigned flags) {
   int err;
   DKBUF_DEBUG;
@@ -20156,6 +21529,7 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
      * Проверяем что переданный ключ совпадает со значением в текущей позиции
      * курсора. Здесь проще вызвать cursor_ops(), так как для обслуживания
      * таблиц с MDBX_DUPSORT также требуется текущий размер данных. */
+    /* @anchor: cursor-put-current-get-ekeymismatch */
     MDBX_val current_key, current_data;
     err = cursor_ops(mc, &current_key, &current_data, MDBX_GET_CURRENT);
     if (unlikely(err != MDBX_SUCCESS))
@@ -20163,12 +21537,21 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
     if (mc->clc->k.cmp(key, &current_key) != 0)
       return MDBX_EKEYMISMATCH;
 
+    /* @anchor: cursor-put-multiple-leg */
     if (unlikely((flags & MDBX_MULTIPLE))) {
       if (unlikely(!mc->subcur))
         return MDBX_EINVAL;
+      /* @anchor: cursor-put-multiple-del-then-insert */
       err = cursor_del(mc, flags & MDBX_ALLDUPS);
       if (unlikely(err != MDBX_SUCCESS))
         return err;
+      /* An empty batch is a deletion by effect: the current value has been
+       * deleted above and there is no new item to position on, so this
+       * exit keeps the state that cursor_del() left. be_filled() is not
+       * applied - it would move the logical position onto the record
+       * under ki[top] and change what the next relative step answers for
+       * a put with nothing to write. */
+      /* @anchor: cursor-put-multiple-empty-after-delete */
       if (unlikely(data[1].iov_len == 0))
         return MDBX_SUCCESS;
       flags -= MDBX_CURRENT;
@@ -20183,12 +21566,14 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
          * отличается, то вместо обновления требуется удаление и
          * последующая вставка. */
         if (mc->subcur->nested_tree.items > 1 || current_data.iov_len != data->iov_len) {
+          /* @anchor: cursor-put-current-replace-values */
           err = cursor_del(mc, flags & MDBX_ALLDUPS);
           if (unlikely(err != MDBX_SUCCESS))
             return err;
           flags -= MDBX_CURRENT;
           goto skip_check_samedata;
         }
+        /* @anchor: cursor-put-current-oversize-node-del */
       } else if (unlikely(node_size(key, data) > env->leaf_nodemax)) {
         /* Уже есть пара key-value хранящаяся в обычном узле. Новые данные
          * слишком большие для размещения в обычном узле вместе с ключом, но
@@ -20201,6 +21586,12 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
         goto skip_check_samedata;
       }
     }
+    /* Nothing is written here and the put has no new item to position on:
+     * the cursor stays in the state the MDBX_GET_CURRENT above has left.
+     * be_filled() is not applied - it would move the logical position
+     * onto the record under ki[top] and change what the next relative
+     * step answers, after a put that changed nothing. */
+    /* @anchor: cursor-put-same-data-nothing-to-update */
     if (!(flags & MDBX_RESERVE) && unlikely(eq_fast(&current_data, data)))
       return MDBX_SUCCESS /* the same data, nothing to update */;
   skip_check_samedata:;
@@ -20210,6 +21601,7 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
   if (unlikely(flags & MDBX_MULTIPLE)) {
     MPROBE_WATCH(cursor_multiple_put, 1);
     batch_dupfix_given = data[1].iov_len;
+    /* @anchor: cursor-put-multiple-zero-len-success */
     if (unlikely(data[1].iov_len == 0))
       return /* nothing todo */ MDBX_SUCCESS;
     batch_dupfix_done = &data[1].iov_len;
@@ -20224,16 +21616,15 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
   } else if ((flags & MDBX_CURRENT) == 0) {
     bool exact = false;
     MDBX_val old_data;
+    /* @anchor: cursor-put-append-block */
     if ((flags & MDBX_APPEND) && mc->tree->items > 0) {
       MDBX_val last_key;
       old_data.iov_base = nullptr;
       old_data.iov_len = 0;
-      /* Issue #66: a persistent cursor parked at the rightmost leaf after the
-       * previous append already holds the whole right edge of the tree in its
-       * stack, so the last key is read from that leaf directly instead of
-       * re-descending from the root via outer_last()/inner_last(). The extra
-       * descent was pure overhead: one full tree_search per appended key. */
-      bool fast_end = false;
+      /* Issue https://github.com/Mithril-mine/libmdbx-devel/issues/66: a persistent cursor parked at the rightmost leaf
+       * after the previous append already holds the whole right edge of the tree in its stack, so the last key is read
+       * from that leaf directly instead of re-descending from the root via outer_last()/inner_last(). The extra descent
+       * was pure overhead: one full tree_search per appended key. */
       if (unlikely(is_pointed(mc) && !(mc->flags & (z_inner | z_hollow)))) {
         intptr_t i;
         for (i = 0; i < mc->top; i++)
@@ -20252,14 +21643,12 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
             goto append_done;
           }
           /* exact or smaller: the generic path must see the true last value */
-          fast_end = false;
           old_data.iov_base = nullptr;
           old_data.iov_len = 0;
         }
       }
-      if (!fast_end) {
-        rc = (mc->flags & z_inner) ? inner_last(mc, &last_key) : outer_last(mc, &last_key, &old_data);
-      }
+      rc = (mc->flags & z_inner) ? inner_last(mc, &last_key) : outer_last(mc, &last_key, &old_data);
+      /* @anchor: cursor-put-append-equal-update-inplace */
       if (likely(rc == MDBX_SUCCESS)) {
         const int cmp = mc->clc->k.cmp(key, &last_key);
         if (likely(cmp > 0)) {
@@ -20278,32 +21667,68 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
     } else {
       /* The `const` qualifier is cast away when passing `key` to `cursor_seek`, which accepts a non-const `MDBX_val *`.
        * This is safe in practice for `MDBX_SET` since `cursor_seek` only writes `*key` back for ops `>= MDBX_SET_KEY`.
-       * Of cause, casting away `const` is fragile solution, but we accept this risk and postpone the fix until a deep
-       * refactoring of related functions. */
+       * Of course, casting away `const` is a fragile solution, but we accept this risk and postpone the fix until a
+       * deep refactoring of related functions. */
       csr_t csr = cursor_seek(mc, (MDBX_val *)key, &old_data, MDBX_SET);
       rc = csr.err;
       exact = csr.exact;
     }
     if (exact) {
       cASSERT0(mc, rc == MDBX_SUCCESS);
+      /* @anchor: cursor-put-nooverwrite-keyexist */
       if (unlikely(flags & MDBX_NOOVERWRITE)) {
         DEBUG("duplicate key [%s]", DKEY_DEBUG(key));
         *data = old_data;
         return MDBX_KEYEXIST;
       }
       if (unlikely(mc->flags & z_inner)) {
-        /* nested subtree of DUPSORT-database with the same key, nothing to update */
+        /* nested subtree of DUPSORT-database with the same key, nothing to
+         * update: the cursor state is kept, see the lemma
+         * cursor-put-writes-leave-filled of libmdbx-invariants.md. */
+        /* @anchor: cursor-put-inner-same-key-kept */
         return (flags & MDBX_NODUPDATA) ? MDBX_KEYEXIST : MDBX_SUCCESS;
       }
-      if (inner_pointed(mc)) {
-        if (unlikely(flags & MDBX_ALLDUPS)) {
-          rc = cursor_del(mc, MDBX_ALLDUPS);
-          if (unlikely(rc != MDBX_SUCCESS))
-            return rc;
-          flags -= MDBX_ALLDUPS;
-          cASSERT0(mc, mc->top + 1 == mc->tree->height);
-          rc = (mc->top >= 0) ? MDBX_NOTFOUND : MDBX_NO_ROOT;
-        } else if ((flags & (MDBX_RESERVE | MDBX_MULTIPLE)) == 0) {
+      /* @anchor: cursor-put-alldups-replace-values */
+      if (unlikely(flags & MDBX_ALLDUPS) && mc->subcur) {
+        /* Replace all the values of the key with the new one. Only a DUPSORT table has the sub-cursor (§2 of
+         * docs/engineering/cursor-mechanics.md), so the mc->subcur guard confines this to where the flag acts. */
+        if (!inner_pointed(mc) && !(flags & MDBX_MULTIPLE) && unlikely(eq_fast(data, &old_data))) {
+          cASSERT1(mc, mc->clc->v.cmp(data, &old_data) == 0);
+          /* the same single value of a plain node, nothing to update: the
+           * cursor state is kept, see the lemma
+           * cursor-put-writes-leave-filled of libmdbx-invariants.md. */
+          /* @anchor: cursor-put-alldups-equal-single-kept */
+          return (flags & MDBX_NODUPDATA) ? MDBX_KEYEXIST : MDBX_SUCCESS;
+        }
+        /* The key's node is deleted with all its values and the key is sought again before the insert, as the
+         * MDBX_CURRENT path above does for a value too large for the node (the law L-9, З9 in the canonical text, of
+         * docs/engineering/cursor-mechanics.md §3: a put seeks again after its own deletion). An insert right after
+         * that deletion is wrong: a key last in the table went before its predecessor, and a key last on its leaf with
+         * a leaf to its right went into that leaf, where a seek no longer found it (the alldups-single-value-gh0688
+         * unit pins both). The seek is made here, not as a second search from the top: its MDBX_MULTIPLE bookkeeping
+         * zeroes the counter of the batch already counted. */
+        rc = cursor_del(mc, MDBX_ALLDUPS);
+        if (unlikely(rc != MDBX_SUCCESS))
+          return rc;
+        flags -= MDBX_ALLDUPS;
+        /* the seek ends between the neighbours, or the table is empty now and its root is written anew below; key is
+         * cast as by the seek above, for the reason given there */
+        rc = (mc->tree->height == 0) ? MDBX_NO_ROOT : cursor_seek(mc, (MDBX_val *)key, nullptr, MDBX_SET).err;
+        cASSERT0(mc, rc == MDBX_NO_ROOT || rc == MDBX_NOTFOUND);
+        /* @anchor: cursor-put-dupsort-deletion-txn-error */
+        if (unlikely(rc != MDBX_NO_ROOT && rc != MDBX_NOTFOUND)) {
+          /* a key found again after its deletion is impossible: without the assertion it must not pass for a put
+           * that succeeded and wrote nothing. The values are deleted already, so no failure here may leave the
+           * transaction committable, as dupsort_error below does */
+          if (unlikely(rc == MDBX_SUCCESS)) {
+            ERROR("%s", "The key is found again after its deletion, before the insert of its new value.");
+            rc = MDBX_PROBLEM;
+          }
+          mc->txn->flags |= MDBX_TXN_ERROR;
+          return rc;
+        }
+      } else if (inner_pointed(mc)) {
+        if ((flags & (MDBX_RESERVE | MDBX_MULTIPLE)) == 0) {
           old_data = *data;
           csr_t csr = cursor_seek(&mc->subcur->cursor, &old_data, nullptr, MDBX_SET_RANGE);
           if (unlikely(csr.exact)) {
@@ -20312,13 +21737,17 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
               return MDBX_KEYEXIST;
             if (flags & MDBX_APPENDDUP)
               return MDBX_EKEYMISMATCH;
-            /* the same data, nothing to update */
+            /* the same data, nothing to update: the cursor state is
+             * kept, see the lemma cursor-put-writes-leave-filled of
+             * libmdbx-invariants.md. */
+            /* @anchor: cursor-put-inner-exact-same-data-kept */
             return MDBX_SUCCESS;
           } else if (csr.err != MDBX_SUCCESS && unlikely(csr.err != MDBX_NOTFOUND)) {
             be_poor(mc);
             return csr.err;
           }
         }
+        /* @anchor: cursor-put-samedata-noop */
       } else if (!(flags & (MDBX_RESERVE | MDBX_MULTIPLE))) {
         if (unlikely(eq_fast(data, &old_data))) {
           cASSERT1(mc, mc->clc->v.cmp(data, &old_data) == 0);
@@ -20327,8 +21756,9 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
         }
         cASSERT1(mc, mc->clc->v.cmp(data, &old_data) != 0);
       }
+      /* @anchor: cursor-put-current-deletion-no-spoil */
     } else if (unlikely(rc != MDBX_NOTFOUND))
-      return rc;
+      return rc; /* the transaction is not spoiled here after a CURRENT leg's deletion, unlike the ALLDUPS leg (L-9) */
   }
 
   mc->flags &= ~z_after_delete;
@@ -20415,20 +21845,32 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
         }
 
         if (likely(mc->stash >= shift)) {
+          /* @anchor: cursor-put-fixparent-cursor-full */
           if (unlikely(mc->top + mc->stash + shift >= CURSOR_STACK_SIZE)) {
+            /* The in-place overwrite above has been applied and the leftmost-path
+             * key propagation (if any) has been done already, so this exit returns
+             * an error after the operation's own change: the transaction must be
+             * marked broken, exactly as cursor_push() does for its stack-limit exit
+             * (the canonical statement is the "cursor-full-marks-transaction" lemma
+             * of docs/engineering/libmdbx-invariants.md).
+             * https://github.com/Mithril-mine/libmdbx-devel/issues/870 */
             be_poor(mc);
+            mc->txn->flags |= MDBX_TXN_ERROR;
             return MDBX_CURSOR_FULL;
           }
           cursor_undo_enroot(mc, shift);
         }
       }
 
-      cASSERT0(mc, mc->stash == 0);
+      /* The in-place key/slot overwrite above is a write at the cursor's
+       * own position. */
+      /* @anchor: cursor-put-fixparent-inplace-refill */
+      be_filled(mc);
       PROBE_AGAINST_DANGLING_DBI(mc);
       if (CHECKS2_ENABLED()) {
         err = cursor_validate(mc);
         if (unlikely(err != MDBX_SUCCESS))
-          return err;
+          return cursor_validate_failed(mc, err);
       }
       return MDBX_SUCCESS;
     }
@@ -20439,7 +21881,7 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
     if (CHECKS2_ENABLED()) {
       err = cursor_validate(mc);
       if (unlikely(err != MDBX_SUCCESS))
-        return err;
+        return cursor_validate_failed(mc, err);
     }
     node_t *const node = page_node(mc->pg[mc->top], mc->ki[mc->top]);
 
@@ -20493,13 +21935,15 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
           data->iov_base = page2payload(lp.page);
         else
           memcpy(page2payload(lp.page), data->iov_base, data->iov_len);
-
-        cASSERT0(mc, mc->stash == 0);
+        /* The large value is rewritten within the existing overflow
+         * pages: a write at the cursor's own position. */
+        /* @anchor: cursor-put-overflow-inplace-refill */
+        be_filled(mc);
         PROBE_AGAINST_DANGLING_DBI(mc);
         if (CHECKS2_ENABLED()) {
           err = cursor_validate(mc);
           if (unlikely(err != MDBX_SUCCESS))
-            return err;
+            return cursor_validate_failed(mc, err);
         }
         return MDBX_SUCCESS;
       }
@@ -20526,6 +21970,7 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
         /* Was a single item before, must convert now */
         if (!(node_flags(node) & N_DUP)) {
           /* does data match? */
+          /* @anchor: cursor-put-appenddup-ekeymismatch */
           if (flags & MDBX_APPENDDUP) {
             const int cmp = mc->clc->v.cmp(data, &old_data);
             cASSERT1(mc, cmp != 0 || eq_fast(data, &old_data));
@@ -20775,11 +22220,16 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
           goto fix_parent;
         }
 
-        cASSERT0(mc, mc->stash == 0);
+        /* The same-size value is overwritten in place - a write at the
+         * cursor's own position; with MDBX_RESERVE nothing is copied and
+         * the caller's MDBX_val receives the record's data pointer, the
+         * record still counts as written. */
+        /* @anchor: cursor-put-current-inplace-refill */
+        be_filled(mc);
         if (CHECKS2_ENABLED()) {
           err = cursor_validate(mc);
           if (unlikely(err != MDBX_SUCCESS))
-            return err;
+            return cursor_validate_failed(mc, err);
         }
         PROBE_AGAINST_DANGLING_DBI(mc);
         return MDBX_SUCCESS;
@@ -20795,8 +22245,11 @@ insert_node:;
   size_t nsize = is_dupfix_leaf(mc->pg[mc->top]) ? key->iov_len : leaf_size(env, key, ref_data);
   if (page_room(mc->pg[mc->top]) < nsize) {
     rc = page_split(mc, key, ref_data, P_INVALID, insert_key ? naf : naf | MDBX_SPLIT_REPLACE);
-    if (rc == MDBX_SUCCESS && CHECKS2_ENABLED())
+    if (rc == MDBX_SUCCESS && CHECKS2_ENABLED()) {
       rc = insert_key ? cursor_validate(mc) : cursor_validate_updating(mc);
+      if (unlikely(rc != MDBX_SUCCESS))
+        return cursor_validate_failed(mc, rc);
+    }
     cASSERT0(mc, rc || mc->stash == 0);
   } else {
     /* There is room already in this leaf page. */
@@ -20927,17 +22380,20 @@ insert_node:;
     /* Increment count unless we just replaced an existing item. */
     if (insert_data)
       mc->tree->items++;
-    if (insert_key) {
-      if (unlikely(rc != MDBX_SUCCESS))
-        goto dupsort_error;
-      /* If we succeeded and the key didn't exist before,
-       * make sure the cursor is marked valid. */
-      be_filled(mc);
-    }
+    if (insert_key && unlikely(rc != MDBX_SUCCESS))
+      goto dupsort_error;
     if (likely(rc == MDBX_SUCCESS)) {
-      cASSERT0(mc, mc->stash == 0);
+      /* Every put that writes leaves the cursor on the written record
+       * without the eof marks, as mdbx_cursor_put() promises in mdbx.h;
+       * the no-seek MDBX_CURRENT leg and the append-equal leg arrive here
+       * with those flags set and only be_filled() clears them. The
+       * writing in-place exits carry their own refill anchors, the
+       * nothing-writing exits keep the cursor (the anchors sit at their
+       * sites); the lemma cursor-put-writes-leave-filled of
+       * docs/engineering/libmdbx-invariants.md lists every site. */
+      /* @anchor: cursor-put-shared-exit-refill */
+      be_filled(mc);
       PROBE_AGAINST_DANGLING_DBI(mc);
-      cASSERT0(mc, is_filled(mc));
       if (unlikely(batch_dupfix_done)) {
       batch_dupfix_continue:
         /* let caller know how many succeeded, if any */
@@ -20958,10 +22414,18 @@ insert_node:;
       }
       if (CHECKS2_ENABLED())
         rc = cursor_validate(mc);
+      /* A fault site for the exit where the record is written and an error
+       * returns: the validation above is the one a build with the audit has.
+       * The failing result, the validation's own or the site's injection, marks
+       * the transaction like any other error exit of the operation. */
+      MPROBE_FAULT(cursor_put_after_put_err, rc);
+      if (unlikely(rc != MDBX_SUCCESS))
+        return cursor_validate_failed(mc, rc);
     }
     return rc;
 
   dupsort_error:
+    /* @anchor: cursor-put-nested-hive-problem */
     if (unlikely(rc == MDBX_KEYEXIST)) {
       /* should not happen, we deleted that item */
       ERROR("Unexpected %i error while put to nested dupsort's hive", rc);
@@ -20974,6 +22438,7 @@ insert_node:;
 
 int cursor_check_multiple(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsigned flags) {
   (void)key;
+  /* @anchor: cursor-check-multiple-flags */
   if (unlikely(flags & MDBX_RESERVE))
     return MDBX_EINVAL;
   if (unlikely(!(mc->tree->flags & MDBX_DUPFIXED)))
@@ -20991,6 +22456,7 @@ int cursor_check_multiple(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, 
 
 __hot int cursor_put_checklen(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsigned flags) {
   cASSERT0(mc, (mc->flags & z_inner) == 0);
+  /* @anchor: cursor-put-checklen-key-size */
   if (unlikely(key->iov_len > mc->clc->k.lmax || key->iov_len < mc->clc->k.lmin))
     return MDBX_BAD_VALSIZE;
   if (unlikely(data->iov_len > mc->clc->v.lmax || data->iov_len < mc->clc->v.lmin))
@@ -21054,6 +22520,7 @@ __hot int cursor_put_checklen(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *da
 }
 
 __hot int cursor_del(MDBX_cursor *mc, unsigned flags) {
+  /* @anchor: cursor-del-not-filled-enodata */
   if (unlikely(!is_filled(mc))) {
     if (!F_ISSET(mc->flags, z_inner | z_eof_hard))
       return MDBX_ENODATA;
@@ -21095,11 +22562,22 @@ __hot int cursor_del(MDBX_cursor *mc, unsigned flags) {
         PROBE_AGAINST_DANGLING_DBI(mc);
         return inner_tail_deleted(&mc->subcur->cursor) ? MDBX_SUCCESS : MDBX_ENODATA;
       }
+      /* The nested call deletes the value before it can fail: on its audit
+       * exit the value is gone, the transaction is not marked, and none of the
+       * bookkeeping below is done. The count of the table follows the nested
+       * one on that exit too, since the cut APIs tell an error after a
+       * deletion by it (INV-CUT-COUNT of
+       * docs/engineering/libmdbx-invariants.md). The rest of the bookkeeping
+       * needs the success of the nested call. */
+      const uint64_t dups = mc->subcur->nested_tree.items;
       rc = cursor_del(&mc->subcur->cursor, 0);
-      if (unlikely(rc != MDBX_SUCCESS))
+      if (unlikely(rc != MDBX_SUCCESS)) {
+        mc->tree->items -= dups - mc->subcur->nested_tree.items;
         return rc;
+      }
       PROBE_AGAINST_DANGLING_DBI(mc);
       /* If sub-DB still has entries, we're done */
+      /* @anchor: cursor-del-nested-tree-update */
       if (mc->subcur->nested_tree.items) {
         if (node_flags(node) & N_TREE) {
           /* update table info */
@@ -21139,17 +22617,17 @@ __hot int cursor_del(MDBX_cursor *mc, unsigned flags) {
         /* After the delete the inner cursor may stay past the tail of the
          * multi-values (ki == page_numkeys): mark the state explicitly, so a
          * repeated delete is a legal no-op and CRUD may not go out of the
-         * data bounds (issues #301/#305). */
+         * data bounds (issues https://github.com/Mithril-mine/libmdbx-devel/issues/301 and
+         * https://github.com/Mithril-mine/libmdbx-devel/issues/305). */
         MDBX_cursor *const mi = &mc->subcur->cursor;
         /* After the delete consumed the last multi-value of the key, the
          * inner cursor stays on the last remaining value or past the tail
          * of the multi-values with the eof state: mark it explicitly, so a
          * repeated delete is a legal no-op, while CRUD from a seeked-to
-         * position may not go out of the data bounds (issues #301/#305).
-         * Not-filled implies the z_eof_hard eof-state (a hollow inner never
-         * reaches this point: the key survived, the nested tree is live) —
-         * a legitimate delete always finds the inner filled, so the no-op
-         * cannot mask one. */
+         * position may not go out of the data bounds (issues https://github.com/Mithril-mine/libmdbx-devel/issues/301
+         * and https://github.com/Mithril-mine/libmdbx-devel/issues/305). Not-filled implies the z_eof_hard eof-state (a
+         * hollow inner never reaches this point: the key survived, the nested tree is live) — a legitimate delete
+         * always finds the inner filled, so the no-op cannot mask one. */
         if (!is_filled(mi))
           mi->flags |= z_inner_tail_deleted;
         mc->tree->items -= 1;
@@ -21241,6 +22719,7 @@ del_key:
     if (top > m3->top || m3->pg[top] != mp)
       continue;
     /* if m3 points past last node in page, find next sibling */
+    /* @anchor: cursor-del-inner-past-end */
     if (m3->ki[top] >= nkeys) {
       rc = cursor_sibling_right(m3);
       if (rc == MDBX_NOTFOUND) {
@@ -21251,6 +22730,7 @@ del_key:
       if (unlikely(rc != MDBX_SUCCESS))
         goto fail;
     }
+    /* @anchor: cursor-del-subcur-gate */
     if (!m3->subcur)
       continue;
     if (!is_filled(m3)) {
@@ -21297,6 +22777,13 @@ del_key:
   cASSERT0(mc, rc == MDBX_SUCCESS);
   if (CHECKS2_ENABLED())
     rc = cursor_validate(mc);
+  /* A fault site for the exit where the record is deleted and an error
+   * returns: the validation above is the one a build with the audit has.
+   * The failing result, the validation's own or the site's injection, marks
+   * the transaction like any other error exit of the operation. */
+  MPROBE_FAULT(cursor_del_after_delete_err, rc);
+  if (unlikely(rc != MDBX_SUCCESS))
+    return cursor_validate_failed(mc, rc);
   return rc;
 
 fail:
@@ -21345,6 +22832,25 @@ bailout:
   return err;
 }
 
+/* The poor-normalization of the couple-setup error exits of cursor_bring()
+ * (the same cause as the seek's N_DUP-leg exits,
+ * `@anchor:cursor-seek-dup-err-pair-normalize`): an error exit after the
+ * couple's setup must not leave it half-positioned - every error other than
+ * the NOTFOUND miss makes the whole couple poor, while the miss (an empty,
+ * i.e. crafted, nested tree) keeps the outer pointed for the callers'
+ * NOTFOUND postconditions;
+ *
+ * the helper returns nothing on purpose: a cold callee is not inlined by
+ * GCC, and an error code returned across that boundary is opaque to the
+ * interprocedural analysis - the compiler would then see a "success without
+ * the key written" path, which the LTO link of the amalgamated build (`make
+ * dist`) reports as an error. The caller returns its own err, keeping the
+ * knowledge that the exit is not a success. */
+__cold static __noinline void cursor_bring_normalize_poor(MDBX_cursor *mc, const int err) {
+  if (err != MDBX_NOTFOUND)
+    be_poor(mc);
+}
+
 /* Функция-шаблон: Приземляет курсор на данные в текущей позиции.
  * В том числе, загружает данные во вложенный курсор при его наличии. */
 static __always_inline int cursor_bring(const bool inner, const bool tend2first, MDBX_cursor *__restrict mc,
@@ -21379,13 +22885,21 @@ static __always_inline int cursor_bring(const bool inner, const bool tend2first,
   const node_t *__restrict node = page_node(mp, ki);
   if (!inner && (node_flags(node) & N_DUP)) {
     int err = cursor_dupsort_setup(mc, node, mp);
-    if (unlikely(err != MDBX_SUCCESS))
+    if (unlikely(err != MDBX_SUCCESS)) {
+      /* The setup never returns a miss, so the normalization makes the
+       * couple poor here unconditionally (see the helper above). */
+      cursor_bring_normalize_poor(mc, err);
       return err;
+    }
     MDBX_ANALYSIS_ASSUME(mc->subcur != nullptr);
     if (node_flags(node) & N_TREE) {
       err = tend2first ? inner_first(&mc->subcur->cursor, data) : inner_last(&mc->subcur->cursor, data);
-      if (unlikely(err != MDBX_SUCCESS))
+      if (unlikely(err != MDBX_SUCCESS)) {
+        /* The nested navigation's failure: the miss keeps the outer pointed,
+         * every other error leaves the couple poor - the helper above. */
+        cursor_bring_normalize_poor(mc, err);
         return err;
+      }
     } else {
       if (!tend2first) {
         mc->subcur->cursor.ki[0] = (indx_t)mc->subcur->nested_tree.items - 1;
@@ -21462,6 +22976,7 @@ static __always_inline int cursor_step(const bool inner, const bool forward, MDB
       else
         return inner ? inner_last(mc, key) : outer_last(mc, key, data);
     }
+    /* @anchor: cursor-step-after-delete-notfound */
     mc->flags = inner ? z_inner | z_poor_mark : z_poor_mark;
     return (state & z_after_delete) ? MDBX_NOTFOUND : MDBX_ENODATA;
   }
@@ -21495,6 +23010,49 @@ static __always_inline int cursor_step(const bool inner, const bool forward, MDB
     if (mc->flags & z_hollow) {
       cASSERT0(mc, !inner_pointed(mc) || inner_hollow(mc));
       return MDBX_ENODATA;
+    }
+
+    /* Any backward move from the readable eof-soft park (the state `E` of
+     * docs/engineering/cursor-mechanics.md) cancels the park up front, before
+     * the move is attempted - the rule is the same for PREV/PREV_DUP/
+     * PREV_NODUP: on a success be_filled() would clear the same bits on the
+     * bring anyway, on a miss (PREV_DUP answers it at once, with or without a
+     * move attempt) the position is kept readable on the same record - "from
+     * the first -> MDBX_NOTFOUND keeping the position". Otherwise the
+     * surviving z_eof_soft would send the next NEXT into the end-of-data
+     * early-return below although the next data item exists
+     * (issue https://github.com/Mithril-mine/libmdbx-devel/issues/967). */
+    /* @anchor: cursor-step-eof-soft-backward-miss */
+    if (!inner && !forward && is_eof_soft_park(mc))
+      eof_soft_park_cancel(mc);
+
+    /* The readable park of a missed forward step: the outer stays on its key and the inner stays
+     * on the value the couple was delivered at (the z_eof_soft that eof_hard_clear() leaves on the
+     * `@anchor:cursor-seek-eof-hard-downgrade` path), so the previous data item is the inner's
+     * previous value - exactly what the fast path tries from a clean position. The inner's miss
+     * (its first value) falls through to the previous-key turn below; PREV_DUP reports that miss
+     * as a miss. PREV_NODUP is a key-level turn and skips the inner, as every nodup op does.
+     * The same park shape arises after deleting the key's last value: the inner then carries
+     * z_inner_tail_deleted with z_eof_hard, and inner_prev() re-enters through its own eof-hard
+     * leg to answer the last remaining value (the put_del records of the golden diff). */
+    /* @anchor: cursor-step-eof-soft-inner-turn */
+    if (!inner && !forward && state == z_eof_soft && inner_pointed(mc) && op != MDBX_PREV_NODUP) {
+      int err = inner_prev(&mc->subcur->cursor, data);
+      if (likely(err == MDBX_SUCCESS)) {
+        be_filled(mc);
+        get_key_optional(page_node(mp, ki), key);
+        return MDBX_SUCCESS;
+      }
+      if (unlikely(err != MDBX_NOTFOUND && err != MDBX_ENODATA)) {
+        cASSERT0(mc, !inner_pointed(mc));
+        return err;
+      }
+      if (op == MDBX_PREV_DUP) {
+        /* The inner's turn was tried and missed at its first value: a plain miss
+         * keeps the couple readable on the same record. The park has been
+         * cancelled up front above, so the answer carries no mark. */
+        return err;
+      }
     }
 
     if (!inner && op == (forward ? MDBX_NEXT_DUP : MDBX_PREV_DUP))
@@ -21807,6 +23365,66 @@ int cursor_scroll_backward(MDBX_cursor *mc, intptr_t amount, int level) {
   }
 }
 
+/* @anchor: cursor-seek-dup-err-pair-normalize */
+__cold static csr_t dup_err_pair_normalize(MDBX_cursor *mc, csr_t ret) {
+  /* The error exits of the N_DUP leg: cursor_dupsort_setup() has already
+   * materialized the couple's inner cursor (on a sub-page dupset the setup
+   * itself positions it; on a nested-tree dupset, N_DUP|N_TREE, the setup
+   * leaves it fresh and the position is taken by the inner navigation - the
+   * inner seek / inner_first(). Of that navigation's failures other than
+   * NOTFOUND, the tree_search() failures be_poor() the inner themselves (a
+   * check_leaf_type() rejection inside tree_search() included - it goes
+   * through the bailout); the inner stays positioned on a raw return after
+   * the descent has positioned the stack, such as the check_leaf_type()
+   * rejection on the leaf of the seek's own descent (got_node) or of
+   * cursor_bring()). With a
+   * fresh pre-state the outer still carries its untouched z_fresh_mark -
+   * which byte-classifies as hollow (flags < 0) - so an un-normalized exit
+   * leaves a hollow outer with a positioned inner, which violates the
+   * is_hollow() precondition of src/cursor.h and makes the next
+   * MDBX_GET_CURRENT abort a checking build. The exit postcondition, by the
+   * result:
+   *  - MDBX_BAD_VALSIZE keeps the wrong-size refusal contract (issue
+   *    https://github.com/Mithril-mine/libmdbx-devel/issues/690): the outer
+   *    stays at the sought key - the value position is not preserved (the
+   *    setup repositions a sub-page dupset's inner to the dupset's first
+   *    value, a nested-tree one stays fresh) - and only a hollow outer drops
+   *    its inner position - by the raw `mc->flags < 0`
+   *    test, since is_hollow() asserts the very precondition being repaired
+   *    before answering;
+   *  - MDBX_NOTFOUND is the miss and keeps the target_not_found shape (the
+   *    hollow-normalization, below) for a hollow pre-state - which leaves the
+   *    outer pointed as cursor_ops() requires for a miss on a non-empty
+   *    table; for a filled pre-state (reachable only by craft, the
+   *    inner_first() miss on an empty nested subtree) the helper changes
+   *    nothing and the cursor stays filled at the sought key's node with the
+   *    fresh inner - the exact flag stays as the descent left it, since
+   *    clearing it would send cursor_put() down the insert path over the
+   *    positioned pair;
+   *  - every other error (the corruption class and the rest) leaves the
+   *    whole couple poor by be_poor(), per the owner's decision for the same
+   *    cause - an error exit after the couple's setup must not leave it
+   *    half-positioned; the cursor_bring() contour is normalized the same
+   *    way. The exact flag is cleared with the poor reset, keeping the
+   *    exact-implies-success invariant for the readers of `csr.exact`
+   *    together with an error result - cursor_put() (a stale exact flag
+   *    would walk its insert path on the poor couple, i.e. the pg[-1]/ki[-1]
+   *    reads behind the top == -1 stack) and the doubtless legs of
+   *    cursor_ops() (a stale exact flag would make the TO_KEY_xxx legs step
+   *    from the poor cursor and the TO_PAIR_xxx legs answer a bogus
+   *    SUCCESS/NOTFOUND from the cmp of the untouched data)
+   *    - as the cursor_dupsort_setup() failure exit above already does.
+   * The same two exits serve a nested-tree dupset (N_DUP|N_TREE) as well.
+   * See <https://github.com/Mithril-mine/libmdbx-devel/issues/917>. */
+  if (ret.err != MDBX_BAD_VALSIZE && ret.err != MDBX_NOTFOUND) {
+    ret.exact = false;
+    be_poor(mc);
+  } else if (mc->flags < 0) {
+    inner_gone(mc);
+  }
+  return ret;
+}
+
 __hot csr_t cursor_seek(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, MDBX_cursor_op op) {
   DKBUF_DEBUG;
 
@@ -21892,6 +23510,7 @@ __hot csr_t cursor_seek(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, MDBX_cur
 
       /* Если в стеке курсора есть страницы справа, то продолжим искать там. */
       cASSERT0(mc, mc->tree->height > mc->top);
+      /* @anchor: cursor-seek-eof-right-edge */
       for (intptr_t i = 0; i < mc->top; i++)
         if ((size_t)mc->ki[i] + 1 < page_numkeys(mc->pg[i]))
           goto continue_other_pages;
@@ -21899,6 +23518,7 @@ __hot csr_t cursor_seek(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, MDBX_cur
       /* Ключ больше последнего. */
       mc->ki[mc->top] = (indx_t)nkeys;
       if (op < MDBX_SET_RANGE) {
+      /* @anchor: cursor-seek-target-not-found-hollow */
       target_not_found:
         cASSERT0(mc, op == MDBX_SET || op == MDBX_SET_KEY || op == MDBX_GET_BOTH || op == MDBX_GET_BOTH_RANGE);
         /* Операция предполагает поиск конкретного ключа, который не найден.
@@ -21947,11 +23567,28 @@ search_node:
     if (op < MDBX_SET_RANGE)
       goto target_not_found;
 
+    /* @anchor: cursor-seek-inexact-leaf-sibling */
     if (node == nullptr) {
       DEBUG("%s", "===> inexact leaf not found, goto sibling");
       ret.err = cursor_sibling_right(mc);
-      if (unlikely(ret.err != MDBX_SUCCESS))
+      if (unlikely(ret.err != MDBX_SUCCESS)) {
+        /* @anchor: cursor-seek-miss-past-end-slot */
+        if (likely(ret.err == MDBX_NOTFOUND)) {
+          /* The exhausted sibling tail parks ki == numkeys - 1 with the eof
+           * flags set (cursor_sibling_right()); the seek miss must hand the
+           * same past-the-tail slot the fast path does
+           * (`@anchor:cursor-seek-eof-right-edge`), for MDBX_GET_CURRENT
+           * refuses the whole eof zone
+           * (`@anchor:cursor-ops-eof-hard-notfound`). The
+           * normalization stands at this call site, not inside
+           * cursor_sibling_right(): its tail serves MDBX_NEXT as well,
+           * whose failed step keeps parking in the readable state E of
+           * cursor-mechanics.md 5.5. */
+          cASSERT0(mc, mc->ki[mc->top] == (indx_t)page_numkeys(mc->pg[mc->top]) - 1);
+          mc->ki[mc->top] += 1;
+        }
         return ret; /* no entries matched */
+      }
       mp = mc->pg[mc->top];
       cASSERT0(mc, is_leaf(mp));
       if (!is_dupfix_leaf(mp))
@@ -21962,6 +23599,7 @@ search_node:
 got_node:
   cASSERT0(mc, is_pointed(mc) && !inner_pointed(mc));
   cASSERT0(mc, mc->ki[mc->top] < page_numkeys(mc->pg[mc->top]));
+  /* @anchor: cursor-seek-leaf-type-check */
   if (!MDBX_DISABLE_VALIDATION && unlikely(!check_leaf_type(mc, mp))) {
     ERROR("unexpected leaf-page #%" PRIaPGNO " type 0x%x seen by cursor", mp->pgno, mp->flags);
     ret.err = MDBX_CORRUPTED;
@@ -21995,7 +23633,7 @@ got_node:
       if (node_flags(node) & N_TREE) {
         ret.err = inner_first(&mc->subcur->cursor, data);
         if (unlikely(ret.err != MDBX_SUCCESS))
-          return ret;
+          return dup_err_pair_normalize(mc, ret);
       } else if (data) {
         const page_t *inner_mp = mc->subcur->cursor.pg[0];
         cASSERT0(mc, is_subpage(inner_mp) && is_leaf(inner_mp));
@@ -22011,13 +23649,15 @@ got_node:
       if (unlikely(ret.err != MDBX_SUCCESS)) {
         if (ret.err == MDBX_NOTFOUND && op < MDBX_SET_RANGE)
           goto target_not_found;
-        return ret;
+        return dup_err_pair_normalize(mc, ret);
       }
       if (op == MDBX_GET_BOTH && !ret.exact)
         goto target_not_found;
     }
+    /* @anchor: cursor-seek-dupsort-range-leg */
   } else if (likely(data)) {
     if (op <= MDBX_GET_BOTH_RANGE) {
+      /* @anchor: cursor-seek-dupsort-badvalsize */
       if (unlikely(data->iov_len < mc->clc->v.lmin || data->iov_len > mc->clc->v.lmax)) {
         ret.err = MDBX_BAD_VALSIZE;
         return ret;
@@ -22042,16 +23682,20 @@ got_node:
       ret.err = node_read(mc, node, &actual_data, mc->pg[mc->top]);
       if (unlikely(ret.err != MDBX_SUCCESS))
         return ret;
+      /* @anchor: cursor-seek-single-value-compare-leg */
       const int cmp = mc->clc->v.cmp(&aligned_data, &actual_data);
       if (cmp) {
-        if (op != MDBX_GET_BOTH_RANGE) {
-          cASSERT0(mc, op == MDBX_GET_BOTH);
+        /* The key stores a single value and the sought one does not match it. For GET_BOTH no such pair
+         * exists: the miss takes the hollow normalization of the misses above (`target_not_found`,
+         * `@anchor:cursor-seek-target-not-found-hollow`). For GET_BOTH_RANGE a greater sought value means
+         * no value of the key is at or after it, and takes that normalization too; a lesser sought value
+         * is not a miss and goes on below, for the single value is exactly the first one at or after it.
+         * NOTFOUND must not leave the previous position readable
+         * (https://github.com/Mithril-mine/libmdbx-devel/issues/674, cursor-mechanics.md
+         * `@anchor:cursor-both-family-tables`). */
+        cASSERT0(mc, op == MDBX_GET_BOTH || op == MDBX_GET_BOTH_RANGE);
+        if (op != MDBX_GET_BOTH_RANGE || cmp > 0)
           goto target_not_found;
-        }
-        if (cmp > 0) {
-          ret.err = MDBX_NOTFOUND;
-          return ret;
-        }
       }
       *data = actual_data;
     } else {
@@ -22084,8 +23728,14 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
     if (unlikely(!is_filled(mc))) {
       if (is_hollow(mc))
         return MDBX_ENODATA;
-      if (mc->ki[mc->top] >= page_numkeys(mc->pg[mc->top]))
-        return MDBX_NOTFOUND;
+      /* Not filled and not hollow means z_eof_hard: the whole eof zone
+       * refuses, including the park physically on the last record (issue
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/691), whose
+       * readable exception lived here as the ki-vs-numkeys check.
+       * cursor_put(MDBX_CURRENT) follows this answer through its internal
+       * GET_CURRENT (`@anchor:cursor-put-current-get-ekeymismatch`). */
+      /* @anchor: cursor-ops-eof-hard-notfound */
+      return MDBX_NOTFOUND;
     }
     if (mc->flags & z_after_delete)
       return outer_next(mc, key, data, MDBX_NEXT_NODUP);
@@ -22097,11 +23747,13 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
        * mark implies the eof state, i.e. the inner is not filled */
       return outer_next(mc, key, data, MDBX_NEXT);
     else {
+      /* @anchor: cursor-ops-get-current-node-read */
       const page_t *mp = mc->pg[mc->top];
       const node_t *node = page_node(mp, mc->ki[mc->top]);
       get_key_optional(node, key);
       if (!data)
         return MDBX_SUCCESS;
+      /* @anchor: cursor-ops-nodup-descend-subcur */
       if (node_flags(node) & N_DUP) {
         if (!MDBX_DISABLE_VALIDATION && unlikely(!mc->subcur))
           return unexpected_dupsort(mc);
@@ -22109,8 +23761,9 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
         if (unlikely(!is_filled(mc))) {
           if (is_hollow(mc))
             return MDBX_ENODATA;
-          if (mc->ki[mc->top] >= page_numkeys(mc->pg[mc->top]))
-            return MDBX_NOTFOUND;
+          /* the inner's eof zone refuses as the outer's does
+           * (@anchor:cursor-ops-eof-hard-notfound) */
+          return MDBX_NOTFOUND;
         }
         mp = mc->pg[mc->top];
         if (is_dupfix_leaf(mp))
@@ -22126,6 +23779,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
 
   case MDBX_GET_BOTH:
   case MDBX_GET_BOTH_RANGE:
+    /* @anchor: cursor-ops-multival-args-checks */
     if (unlikely(data == nullptr))
       return MDBX_EINVAL;
     if (unlikely(mc->subcur == nullptr))
@@ -22142,13 +23796,21 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
       cASSERT0(mc, is_filled(mc));
     else if (rc == MDBX_NOTFOUND && mc->tree->items) {
       cASSERT0(mc, is_pointed(mc));
-      cASSERT0(mc, op == MDBX_SET_RANGE || op == MDBX_GET_BOTH_RANGE || is_hollow(mc));
-      cASSERT0(mc, op == MDBX_GET_BOTH_RANGE || inner_hollow(mc));
-    } else
+      /* SET_RANGE parks the past-the-end slot (Xa); every exact-seek op,
+       * GET_BOTH_RANGE included (the single-value miss joins the hollow
+       * normalization, `@anchor:cursor-seek-target-not-found-hollow`),
+       * hollows the couple. */
+      cASSERT0(mc, op == MDBX_SET_RANGE || is_hollow(mc));
+      cASSERT0(mc, op == MDBX_SET_RANGE || inner_hollow(mc));
+    } else if (rc != MDBX_BAD_VALSIZE)
+      /* A wrong key/data size is rejected by check_key() without touching the cursor, which stays
+       * positioned and possibly filled; every other error leaves it poor (issue
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/690). */
       cASSERT0(mc, is_poor(mc) && !is_filled(mc));
     return rc;
 
   case MDBX_SEEK_AND_GET_MULTIPLE:
+    /* @anchor: cursor-multiple-mprobe-watch */
     MPROBE_WATCH(cursor_multiple_seek, 1);
     if (unlikely(!key))
       return MDBX_EINVAL;
@@ -22188,15 +23850,27 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
     rc = outer_next(mc, key, data, MDBX_NEXT_DUP);
     if (unlikely(rc != MDBX_SUCCESS))
       return rc;
-    else {
-    fetch_multiple:
-      cASSERT0(mc, is_filled(mc) && inner_filled(mc));
-      MDBX_cursor *mx = &mc->subcur->cursor;
-      data->iov_len = page_numkeys(mx->pg[mx->top]) * mx->tree->dupfix_size;
-      data->iov_base = page2payload(mx->pg[mx->top]);
-      mx->ki[mx->top] = (indx_t)page_numkeys(mx->pg[mx->top]) - 1;
+    if (unlikely(!inner_filled(mc))) {
+      /* A fresh cursor's first forward step is turned into outer_first() by
+       * cursor_step(), which positions a single-value key as a plain node
+       * and leaves the inner cursor unpositioned - there is no dupfix page
+       * to fetch a batch from. Per the operation's composition (a NEXT_DUP
+       * step plus the batch, degenerated to FIRST for a fresh cursor -
+       * cursor-mechanics.md §5.7) this call returns the first batch, and
+       * cursor_bring() has already delivered the plain node into `data`:
+       * there is nothing to fetch, the batch of one is in place (issue
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/687). */
+      cASSERT0(mc, is_filled(mc) && !inner_pointed(mc));
       return MDBX_SUCCESS;
     }
+  fetch_multiple: {
+    cASSERT0(mc, is_filled(mc) && inner_filled(mc));
+    MDBX_cursor *mx = &mc->subcur->cursor;
+    data->iov_len = page_numkeys(mx->pg[mx->top]) * mx->tree->dupfix_size;
+    data->iov_base = page2payload(mx->pg[mx->top]);
+    mx->ki[mx->top] = (indx_t)page_numkeys(mx->pg[mx->top]) - 1;
+    return MDBX_SUCCESS;
+  }
 
   case MDBX_PREV_MULTIPLE:
     MPROBE_WATCH(cursor_multiple_prev, 1);
@@ -22204,6 +23878,19 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
       return MDBX_EINVAL;
     if (unlikely(mc->subcur == nullptr || (mc->tree->flags & MDBX_DUPFIXED) == 0))
       return MDBX_INCOMPATIBLE;
+    /* From the readable eof-soft park `E` the same law holds as in cursor_step(): any backward move
+     * cancels the park up front, whatever the answer - both exits of cursor_sibling_left()
+     * (SUCCESS and MDBX_NOTFOUND) must leave the couple without the mark, otherwise the following
+     * MDBX_NEXT_MULTIPLE falls into the end-of-data early-return of cursor_step() although values
+     * remain (issue https://github.com/Mithril-mine/libmdbx-devel/issues/967). The gate therefore
+     * stands before the ENODATA entry rejection below, so a backward move from the park answers the
+     * rejection already without the mark (the unpointed-inner entry, e.g. after the degenerate
+     * NEXT_MULTIPLE of issue https://github.com/Mithril-mine/libmdbx-devel/issues/687), while the
+     * unfilled entries the gate does not match (hollow, the eof-hard Xb/Xv) keep their state as any
+     * refusal without a move attempt. */
+    /* @anchor: cursor-get-prev-multiple-eof-soft-cancel */
+    if (is_eof_soft_park(mc))
+      eof_soft_park_cancel(mc);
     if (unlikely(!is_filled(mc) || !inner_filled(mc)))
       return MDBX_ENODATA;
     rc = cursor_sibling_left(&mc->subcur->cursor);
@@ -22215,12 +23902,13 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
   case MDBX_NEXT:
   case MDBX_NEXT_NODUP:
     rc = outer_next(mc, key, data, op);
-    /* The z_eof_hard flag reflects internal intermediate state and must not be exposed to outer code after an next-ops.
-     * Elsewise a tree rebalance after deletion may going wrong. So just clear it in both cursors, but only when
-     * positioned on an element: a past-the-tail position (ki == page_numkeys) must keep z_eof_hard, otherwise it would
-     * read as positioned/filled and CRUD would go out of the data bounds. */
-    eof_hard_clear(mc);
-    eof_hard_clear(&((cursor_couple_t *)mc)->inner.cursor);
+    /* @anchor: cursor-seek-eof-hard-downgrade */
+    if (unlikely(rc != MDBX_SUCCESS)) {
+      /* The z_eof_hard downgrade is required only on an unsuccess path:
+       * after a success be_filled() has already reset the flags, so the
+       * call would be a proven no-op (see eof_hard_clear()). */
+      eof_hard_clear(mc);
+    }
     return rc;
 
   case MDBX_PREV_DUP:
@@ -22243,11 +23931,17 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
       node_t *node = page_node(mc->pg[mc->top], mc->ki[mc->top]);
       get_key_optional(node, key);
       if ((node_flags(node) & N_DUP) == 0)
-        return node_read(mc, node, data, mc->pg[mc->top]);
+        rc = node_read(mc, node, data, mc->pg[mc->top]);
       else if (MDBX_DISABLE_VALIDATION || likely(mc->subcur))
-        return ((op == MDBX_FIRST_DUP) ? inner_first : inner_last)(&mc->subcur->cursor, data);
+        rc = ((op == MDBX_FIRST_DUP) ? inner_first : inner_last)(&mc->subcur->cursor, data);
       else
         return unexpected_dupsort(mc);
+      /* The positioning on the dup values ends the pending-delete state regardless of
+       * the result: a subsequent GET_CURRENT must not jump to the next key and the
+       * dup steps must walk the values, not be absorbed by z_after_delete
+       * <https://github.com/Mithril-mine/libmdbx-devel/issues/713>). */
+      mc->flags &= ~z_after_delete;
+      return rc;
     }
     __unreachable();
 
@@ -22282,6 +23976,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
       }
       if (rc == MDBX_SUCCESS && !csr.exact)
         rc = MDBX_RESULT_TRUE;
+      /* @anchor: cursor-ops-upperbound-fixups */
       if (unlikely(op == MDBX_SET_UPPERBOUND)) {
         /* minor fixups for MDBX_SET_UPPERBOUND */
         if (rc == MDBX_RESULT_TRUE)
@@ -22309,10 +24004,13 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
         cASSERT0(mc, csr.err == MDBX_SUCCESS);
         if (op == MDBX_TO_KEY_LESSER_THAN)
           rc = outer_prev(mc, key, data, MDBX_PREV_NODUP);
+        /* @anchor: cursor-ops-to-key-greater-raw-next */
         else if (op == MDBX_TO_KEY_GREATER_THAN)
           rc = outer_next(mc, key, data, MDBX_NEXT_NODUP);
+        /* @anchor: cursor-ops-nodup-outer-steps */
       } else if (op < MDBX_TO_KEY_EQUAL && (rc == MDBX_NOTFOUND || rc == MDBX_SUCCESS))
         rc = outer_prev(mc, key, data, MDBX_PREV_NODUP);
+      /* @anchor: cursor-ops-to-key-equal-notfound */
       else if (op == MDBX_TO_KEY_EQUAL && rc == MDBX_SUCCESS)
         rc = MDBX_NOTFOUND;
     }
@@ -22334,6 +24032,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
       if (rc == MDBX_SUCCESS) {
         cASSERT0(mc, csr.exact);
         if (inner_pointed(mc)) {
+          /* @anchor: cursor-ops-inner-dupsort-seek */
           MDBX_cursor *const mx = &mc->subcur->cursor;
           csr = cursor_seek(mx, &save_data, nullptr, MDBX_SET_RANGE);
           rc = csr.err;
@@ -22341,7 +24040,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
            * only on the exact match: ops without further moves (the
            * ..._GREATER_OR_EQUAL ones) would otherwise return the stale
            * first multi-value of the key while positioned at the found one
-           * (issue #378) */
+           * (issue https://github.com/Mithril-mine/libmdbx/issues/378) */
           if (rc == MDBX_SUCCESS)
             *data = save_data;
           if (csr.exact) {
@@ -22411,7 +24110,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
            * exact match - ops without further moves (the
            * ..._GREATER_OR_EQUAL ones) would otherwise return the stale
            * first multi-value while positioned at the found one (issue
-           * #378) */
+           * https://github.com/Mithril-mine/libmdbx/issues/378) */
           if (rc == MDBX_SUCCESS)
             *data = save_data;
           if (csr.exact) {
@@ -22424,6 +24123,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
             rc = outer_prev(mc, key, data, MDBX_PREV);
           else if (op == MDBX_TO_PAIR_EQUAL && rc == MDBX_SUCCESS)
             rc = MDBX_NOTFOUND;
+          /* @anchor: cursor-ops-pair-greater-outer-next */
           else if (op > MDBX_TO_PAIR_EQUAL && rc == MDBX_NOTFOUND)
             rc = outer_next(mc, key, data, MDBX_NEXT);
           if (op == MDBX_TO_PAIR_EQUAL && rc == MDBX_NOTFOUND) {
@@ -22470,6 +24170,7 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
     }
     return rc;
 
+  /* @anchor: cursor-ops-default-unhandled */
   default:
     DEBUG("unhandled/unimplemented cursor operation %u", op);
     return MDBX_EINVAL;
@@ -22654,6 +24355,7 @@ int cursor_distribute(const MDBX_cursor *begin, const MDBX_cursor *end, MDBX_cur
   cursor_copy_position(begin, iter);
   size_t processed = 0;
   for (size_t i = 0; i < array_size; ++i) {
+    /* @anchor: cursor-distribute-poor-behind */
     MDBX_cursor *const mc = array[i];
     if (unlikely(processed >= amount)) {
       be_poor(mc);
@@ -22941,6 +24643,7 @@ MDBX_cursor *cursor_eot(MDBX_cursor *cursor, MDBX_txn *txn) {
       }
     } else {
       /* Restore from backup, i.e. rollback/abort nested txn */
+      /* @anchor: cursor-setup-nested-restore-shadow */
       *cursor = *shadow;
       cursor->signature = stage /* Promote (cur_signature_wait4eot) state to parent txn */;
       if (subcur)
@@ -23220,11 +24923,44 @@ int cursor_check(const MDBX_cursor *mc, int txn_bad_bits) {
   if (unlikely(mc == nullptr))
     return MDBX_EINVAL;
 
+  /* @anchor: cursor-check-signature-badsign */
   if (unlikely(mc->signature != cur_signature_live)) {
     if (mc->signature != cur_signature_ready4dispose)
       return MDBX_EBADSIGN;
     return (txn_bad_bits > MDBX_TXN_FINISHED) ? MDBX_EINVAL : MDBX_SUCCESS;
   }
+
+  /* Ворота транзакции - до опознания «утонувшего» курсора: check_txn() зависит только от
+   * транзакции (сигнатура, флаги, владелец потока), но не от dbi-номера курсора. Поэтому
+   * запись поверх read-only транзакции отвечает MDBX_EACCES отсюда независимо ни от того,
+   * «утонул» ли курсор, ни от позиции его слота (освобождение верхнего именованного слота
+   * фактически уменьшает env->n_dbi за освобождённый слот - ход по концевым «дырам», поэтому
+   * для среднего/переиспользованного предикат cursor_drowned() ложен). От dbi-номера зависят
+   * и остаются за воротами утонувшего все проверки ниже: ENSURE отслеживаемости через
+   * cursor_is_tracked() (список txn->cursors[] обходится по cursor_dbi()), быстрый путь
+   * cursor_dbi_changed() в ветке txn_bad_bits и её ветка MDBX_TXN_HAS_CHILD с dbi_check().
+   * Вынос check_txn() вперёд ставит за эти же ворота и ENSURE: для живого, но
+   * неотслеживаемого курсора в плохой транзакции отвечает код check_txn(), а не ENSURE. */
+  if (txn_bad_bits) {
+    int rc = check_txn(mc->txn, txn_bad_bits & ~MDBX_TXN_HAS_CHILD);
+    if (unlikely(rc != MDBX_SUCCESS)) {
+      cASSERT0(mc, rc != MDBX_RESULT_TRUE);
+      return rc;
+    }
+  }
+
+  /* «Утонувший» курсор: таблица исчезла из снимка после чужого mdbx_drop(dbi, del=true)+commit
+   * или синхронного освобождения слота - метку пишут dbi_update() при коммите чужой транзакции
+   * и dbi_close_locked() из mdbx_dbi_close(), из mdbx_drop(del=true) для fresh-хендла и из
+   * bail-out/gone веток dbi_open_locked() (src/dbi.c, см. cursor_drowned()). Опознаём до
+   * cursor_is_tracked()/cursor_dbi()/cursor_dbi_changed(),
+   * которые для такого курсора выполняют assert или индексацию по номеру освобождённого слота,
+   * и отвечаем MDBX_BAD_DBI - как остальные операции того же читателя через
+   * dbi_check()->dbi_import(). Цена: одна предсказуемая ветка и загрузка env->n_dbi на каждое
+   * курсорное API; дешевле нельзя - без этой ветки последующие проверки работают по «дикому» dbi. */
+  /* @anchor: cursor-check-drowned-baddbi */
+  if (unlikely(cursor_drowned(mc)))
+    return MDBX_BAD_DBI;
 
 #if !defined(__SANITIZE_ADDRESS__)
   /* Проверяем что курсор в связанном списке для отслеживания.
@@ -23238,12 +24974,7 @@ int cursor_check(const MDBX_cursor *mc, int txn_bad_bits) {
 #endif /* __SANITIZE_ADDRESS__ */
 
   if (txn_bad_bits) {
-    int rc = check_txn(mc->txn, txn_bad_bits & ~MDBX_TXN_HAS_CHILD);
-    if (unlikely(rc != MDBX_SUCCESS)) {
-      cASSERT0(mc, rc != MDBX_RESULT_TRUE);
-      return rc;
-    }
-
+    int rc;
     if (likely((mc->txn->flags & MDBX_TXN_HAS_CHILD) == 0))
       /* связанная с курсором транзакций не имеет дочерних, курсор не требует затенения (возможно уже затенён) */
       return likely(!cursor_dbi_changed(mc)) ? MDBX_SUCCESS : MDBX_BAD_DBI;
@@ -23380,12 +25111,16 @@ __noinline int dbi_import(MDBX_txn *txn, const size_t dbi) {
   eASSERT0(env,
            (txn->dbi_state[dbi] & (DBI_LINDO | DBI_SLAIN | DBI_OLDEN | DBI_VALID)) == DBI_LINDO && !txn->cursors[dbi]);
 
+  /* биты «новой таблицы» семьи сохраняются (см. сброс ветки скана dbi_open_locked()) */
+  const uint8_t preserved_new_table = txn->dbi_state[dbi] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY);
+
   /* читаем актуальные флаги и sequence */
   struct dbi_snap_result snap = dbi_snap(env, dbi);
   txn->dbi_seqs[dbi] = snap.sequence;
   if (snap.flags & DB_VALID) {
     txn->dbs[dbi].flags = snap.flags & DB_PERSISTENT_FLAGS;
-    txn->dbi_state[dbi] = (dbi >= CORE_DBS) ? DBI_LINDO | DBI_VALID | DBI_STALE : DBI_LINDO | DBI_VALID;
+    txn->dbi_state[dbi] =
+        ((dbi >= CORE_DBS) ? DBI_LINDO | DBI_VALID | DBI_STALE : DBI_LINDO | DBI_VALID) | preserved_new_table;
     return MDBX_SUCCESS;
   }
 
@@ -23521,45 +25256,237 @@ static defer_free_item_t *dbi_rename_undo_attach(MDBX_txn *txn, MDBX_dbi dbi, de
   return name_item;
 }
 
+/* Отложенный undo переключения реестра окружения при пересоздании таблицы
+ * (см. dbi_bind()): узлы хранят прежние флаги и компараторы слота и
+ * восстанавливаются при abort транзакции, в которой выполнено пересоздание,
+ * либо переносятся в родителя при commit вложенной; при commit базовой
+ * транзакции переключение становится видимым и откат не требуется. */
+typedef struct dbi_rebind_tracking {
+  struct dbi_rebind_tracking *next;
+  MDBX_cmp_func kcmp; /* прежние компараторы слота */
+  MDBX_cmp_func vcmp;
+  uint16_t old_flags; /* прежние пользовательские флаги таблицы в реестре */
+  unsigned dbi;       /* номер слота целиком, слоты ограничены лишь MDBX_MAX_DBI */
+  uint32_t post_seq;  /* счётчик слота после переключения, страж целости при разрядке */
+  bool restore;       /* вердикт стража разрядки, вычисляется для свежайшего узла слота */
+} dbi_rebind_tracking_t;
+
+/* Есть ли у семьи транзакций незакрытое обязательство отката переключения
+ * реестра для слота (пересоздание этой семьи): различает собственную
+ * пересозданную запись от унаследованной из снимка, которые из данных
+ * транзакции неотличимы (и там и там запись пуста и отвечает флагам
+ * реестра). Обязательство вложенной при её commit переходит к родителю,
+ * поэтому список ищется и у родителей. */
+MDBX_NOTHROW_PURE_FUNCTION static bool dbi_rebind_tracking_pending(const MDBX_txn *txn, const size_t dbi) {
+  for (const MDBX_txn *t = txn; t; t = t->parent)
+    for (const dbi_rebind_tracking_t *undo = (const dbi_rebind_tracking_t *)t->dbi_rebind_tracking; undo;
+         undo = undo->next)
+      if (undo->dbi == dbi)
+        return true;
+  return false;
+}
+
+/* Восстановление слота реестра после abort пересоздавшей транзакции: прежние
+ * флаги и компараторы, пределы и методы поиска пересчитываются по флагам.
+ * Счётчик последовательности не откатывается: он был увеличен при
+ * переключении, и все, кто мог видеть переключение, обязаны завершиться.
+ * Вызывается под env->dbi_lock. */
+static __cold void dbi_rebind_rollback(MDBX_env *const env, const size_t dbi, const unsigned old_flags,
+                                       MDBX_cmp_func kcmp, MDBX_cmp_func vcmp) {
+  tree_t restored;
+  memset(&restored, 0, sizeof(restored));
+  restored.flags = (uint16_t)old_flags;
+  env->kvs[dbi].clc.k.cmp = kcmp;
+  env->kvs[dbi].clc.v.cmp = vcmp;
+  env->dbs_flags[dbi] = (uint8_t)old_flags | DB_VALID;
+  /* Отказ tbl_setup() здесь невозможен: единственная причина отказа - отказ
+   * check_table_flags(), а флаги прежние и были приняты тем же вызовом при
+   * предыдущем связывании/пересоздании. Вызов выполняется во всех сборках
+   * (аргумент eASSERT в release не вычисляется, а пересчёт пределов и методов
+   * поиска по восстановленным флагам обязателен - иначе слот остается с
+   * пределами последнего пересоздания, ср. dbi_rebind()). */
+  const int tbl_setup_rc = tbl_setup(env, &env->kvs[dbi], &restored);
+  eASSERT0(env, tbl_setup_rc == MDBX_SUCCESS);
+}
+
+static __cold void dbi_rebind_tracking_discharge(MDBX_env *const env, MDBX_txn *const txn, const bool commit) {
+  dbi_rebind_tracking_t *undo = (dbi_rebind_tracking_t *)txn->dbi_rebind_tracking;
+  txn->dbi_rebind_tracking = nullptr;
+  if (unlikely(!commit)) {
+    /* abort: реестр окружения восстанавливается, таблица остаётся с прежними
+     * флагами и данными. Целость слота стражуется счётчиком, а не буфером
+     * имени: имя могло смениться переименованием (не меняет счётчик и не
+     * портит восстанавливаемые флаги/компараторы), а закрытие/перевыпуск
+     * слота счётчик двигает всегда. Вердикт вычисляется по свежайшему узлу
+     * слота - его post_seq, - а старшие узлы слота наследуют его: собственные
+     * восстановления счётчик не двигают. */
+    ENSURE_OBJ(env, osal_fastmutex_acquire(&env->dbi_lock) == MDBX_SUCCESS);
+    for (dbi_rebind_tracking_t *it = undo; it; it = it->next) {
+      /* вердикт по счётчику для каждого узла: закрытие или перевыпуск слота
+       * увеличил бы счётчик за post_seq переключения */
+      it->restore = it->dbi < env->n_dbi && atomic_load32(&env->dbi_seqs[it->dbi], mo_AcquireRelease) == it->post_seq;
+    }
+    /* Вердикт слота выносит его свежайший узел - первый в списке (список
+     * склеен от свежайших к старым): счётчик сдвигают закрытие/перевыпуск
+     * слота, но не собственные восстановления, поэтому старшие узлы слота
+     * наследуют вердикт свежайшего. Все проходы - до освобождения узлов. */
+    for (dbi_rebind_tracking_t *it = undo; it; it = it->next)
+      for (dbi_rebind_tracking_t *newer = undo; newer != it; newer = newer->next)
+        if (newer->dbi == it->dbi) {
+          it->restore = newer->restore;
+          break;
+        }
+    while (undo) {
+      dbi_rebind_tracking_t *next = undo->next;
+      if (undo->restore) {
+        dbi_rebind_rollback(env, undo->dbi, undo->old_flags, undo->kcmp, undo->vcmp);
+        /* Восстановление отменяет лишь последнее пересоздание слота и не
+         * откатывает счётчик. Ожидающие узлы этого слота в предках семьи
+         * хранят post_seq своего переключения - меньше текущего счётчика,
+         * сдвинутого пересозданиями потомков, - и при своей разрядке сочли бы
+         * слот перевыпущенным, пропустив восстановление: реестр остался бы с
+         * флагами промежуточного пересоздания, а данные таблицы вернулись бы
+         * к исходным при abort предка (проявляется, когда abort вложенной со
+         * своим пересозданием следует за пересозданием в предке). Синхронизация
+         * post_seq с текущим счётчиком сохраняет их стражу: вердикт true здесь
+         * означает, что живых переключений после вершины не было, а закрытие/
+         * перевыпуск слота после этого аборта по-прежнему сместит счётчик за
+         * обновлённый post_seq и отвергнет восстановление. */
+        const uint32_t seq = atomic_load32(&env->dbi_seqs[undo->dbi], mo_AcquireRelease);
+        for (MDBX_txn *p = txn->parent; p; p = p->parent)
+          for (dbi_rebind_tracking_t *it = (dbi_rebind_tracking_t *)p->dbi_rebind_tracking; it; it = it->next)
+            if (it->dbi == undo->dbi)
+              it->post_seq = seq;
+      }
+      osal_free(undo);
+      undo = next;
+    }
+    ENSURE_OBJ(env, osal_fastmutex_release(&env->dbi_lock) == MDBX_SUCCESS);
+  } else if (txn->parent) {
+    /* commit вложенной транзакции: обязательство отката переходит к родителю
+     * вместе с изменениями вложенной. Узлы вложенной моложе ожидающих узлов
+     * родителя и в слитом списке восстанавливаются раньше них; возникшие
+     * позже обязательства родителя прикрепляются к голове списка, поэтому
+     * разрядка всегда идёт от самых молодых узлов к самым старым. */
+    dbi_rebind_tracking_t *last = undo;
+    while (last->next)
+      last = last->next;
+    last->next = (dbi_rebind_tracking_t *)txn->parent->dbi_rebind_tracking;
+    txn->parent->dbi_rebind_tracking = undo;
+  } else {
+    /* commit базовой транзакции: переключение реестра стало видимым */
+    while (undo) {
+      dbi_rebind_tracking_t *next = undo->next;
+      osal_free(undo);
+      undo = next;
+    }
+  }
+}
+
+/* Переключение реестра окружения на пересозданную таблицу: «отравление»
+ * слота, новые компараторы, флаги и пределы, новый sequence. Не может
+ * отказать: check_table_flags() пользовательских флагов выполнен при входе
+ * в mdbx_dbi_open(). Выполняется только после успешного пересоздания
+ * таблицы, чтобы отказ не трогал реестр (лемма
+ * failed-open-keeps-env-handle-state из docs/engineering/libmdbx-invariants.md). */
+static __cold int dbi_rebind(MDBX_txn *txn, const size_t dbi, unsigned user_flags, MDBX_cmp_func keycmp,
+                             MDBX_cmp_func datacmp) {
+  MDBX_env *const env = txn->env;
+  env->dbs_flags[dbi] = DB_POISON;
+  atomic_store32(&env->dbi_seqs[dbi], dbi_seq_next(env, dbi), mo_AcquireRelease);
+
+  const uint32_t seq = dbi_seq_next(env, dbi);
+  const uint16_t db_flags = user_flags & DB_PERSISTENT_FLAGS;
+  env->kvs[dbi].clc.k.cmp = keycmp;
+  env->kvs[dbi].clc.v.cmp = datacmp;
+  txn->dbs[dbi].flags = db_flags;
+  txn->dbs[dbi].dupfix_size = 0;
+  /* Отказ tbl_setup() здесь невозможен: единственная причина - отказ
+   * check_table_flags() для флагов, а они проверены тем же вызовом на входе
+   * в mdbx_dbi_open(), до каких-либо записей. Вызов выполняется во всех
+   * сборках (аргумент eASSERT в release не вычисляется - производить
+   * привязку реестра внутри assert'а нельзя), реестр в этой точке ещё не
+   * тронут после «отравления», поэтому никакой откат не требуется. */
+  const int tbl_setup_rc = tbl_setup(env, &env->kvs[dbi], &txn->dbs[dbi]);
+  eASSERT0(env, tbl_setup_rc == MDBX_SUCCESS);
+  if (unlikely(tbl_setup_rc != MDBX_SUCCESS)) {
+    txn->dbi_state[dbi] = DBI_LINDO;
+    txn->flags |= MDBX_TXN_ERROR;
+    return MDBX_PROBLEM;
+  }
+
+  env->dbs_flags[dbi] = (uint8_t)db_flags | DB_VALID;
+  atomic_store32(&env->dbi_seqs[dbi], seq, mo_AcquireRelease);
+  txn->dbi_seqs[dbi] = seq;
+  return MDBX_SUCCESS;
+}
+
+/* Отказ честного пересоздания отсутствующей в снимке таблицы (record_absent
+ * в dbi_bind()): сброс ветки скана dbi_open_locked() и импорт затёрли метку
+ * drop'а на пути к пересозданию, а таблица в снимке по-прежнему отсутствует.
+ * Восстанавливаем форму состояния, оставленную mdbx_drop() - DBI_SLAIN плюс
+ * биты «новой таблицы» семьи, - как если бы open не выполнялся: commit закроет
+ * слот, abort закроет его для созданной в семье таблицы (DBI_CREAT), а
+ * повторный open по имени ответит кодами slain-хэндла, как из bailout-ветки
+ * create:. Для вызывающих dbi_bind() без сброса ветки скана (fastpath
+ * dbi_open() и псевдо-открытия) метка ещё в состоянии - вызов здесь
+ * идемпотентен и сохраняет её биты семьи; на пути ветки скана восстановление
+ * выполняет выход gone dbi_open_locked() (одна точка на все отказы ноги).
+ * Для существующей в снимке записи (ветка tbl_rebind) метка не нужна:
+ * таблица жива и слот остаётся за ней. */
+static __cold void dbi_bind_fail_slain(MDBX_txn *txn, const size_t dbi) {
+  txn->dbi_state[dbi] = (txn->dbi_state[dbi] & (DBI_LINDO | DBI_OLDEN | DBI_CREAT | DBI_FRESH | DBI_DIRTY)) | DBI_SLAIN;
+}
+
 /* Export or close DBI handles opened in this txn. */
 int dbi_update(MDBX_txn *txn, bool commit) {
   MDBX_env *const env = txn->env;
   bool locked = false;
   defer_free_item_t *defer_chain = nullptr;
-  TXN_FOREACH_DBI_USER(txn, dbi) {
-    if (likely((txn->dbi_state[dbi] & (commit ? DBI_SLAIN : DBI_CREAT)) == 0))
-      continue;
-    if (!locked) {
-      int err = osal_fastmutex_acquire(&env->dbi_lock);
-      if (unlikely(err != MDBX_SUCCESS))
-        return err;
-      locked = true;
-      if (unlikely(dbi >= env->n_dbi))
-        /* хендл был закрыт из другого потока пока захватывали блокировку */
+  /* Commit вложенной транзакции ничего не разряжает: удаление становится
+   * видимым другим транзакциям лишь на коммите базовой, и родитель ещё может
+   * откатиться, восстановив таблицу. Метки DBI_SLAIN, перенесённые в родителя
+   * вместе с изменениями вложенной, закроют слоты на его завершении — форма
+   * «обязательство переходит к родителю», как у undo переименований выше. */
+  if (!commit || !txn->parent)
+    TXN_FOREACH_DBI_USER(txn, dbi) {
+      if (likely((txn->dbi_state[dbi] & (commit ? DBI_SLAIN : DBI_CREAT)) == 0))
         continue;
-    }
-    tASSERT0(txn, dbi < env->n_dbi);
-    if (dbi_changed(txn, dbi))
-      continue;
-    if (commit && !(txn->dbi_state[dbi] & DBI_SLAIN)) {
-      env->dbs_flags[dbi] = (uint8_t)txn->dbs[dbi].flags | DB_VALID;
-    } else {
-      uint32_t seq = dbi_seq_next(env, dbi);
-      defer_free_item_t *item = env->kvs[dbi].name.iov_base;
-      if (item) {
-        env->dbs_flags[dbi] = 0;
-        env->kvs[dbi].name.iov_len = 0;
-        env->kvs[dbi].name.iov_base = nullptr;
-        atomic_store32(&env->dbi_seqs[dbi], seq, mo_AcquireRelease);
-        osal_fence_producer();
-        item->next = defer_chain;
-        defer_chain = item;
-      } else {
-        eASSERT0(env, env->kvs[dbi].name.iov_len == 0);
-        eASSERT0(env, env->dbs_flags[dbi] == 0);
+      if (!locked) {
+        int err = osal_fastmutex_acquire(&env->dbi_lock);
+        if (unlikely(err != MDBX_SUCCESS))
+          return err;
+        locked = true;
+        if (unlikely(dbi >= env->n_dbi))
+          /* хендл был закрыт из другого потока пока захватывали блокировку */
+          continue;
+      }
+      tASSERT0(txn, dbi < env->n_dbi);
+      if (dbi_changed(txn, dbi))
+        continue;
+      /* Синхронизация env->dbs_flags из txn->dbs на коммите (ветка без
+       * DBI_SLAIN в прежнем фильтре здесь) никогда не была достижима:
+       * фильтр пропускает на коммите лишь DBI_SLAIN-слоты, а переключение
+       * реестра при пересоздании выполняется при open, поскольку компараторы
+       * слота разделяются курсорами всех транзакций (лемма
+       * dropped-table-recreate-honest-binding). */
+      {
+        uint32_t seq = dbi_seq_next(env, dbi);
+        defer_free_item_t *item = env->kvs[dbi].name.iov_base;
+        if (item) {
+          env->dbs_flags[dbi] = 0;
+          env->kvs[dbi].name.iov_len = 0;
+          env->kvs[dbi].name.iov_base = nullptr;
+          atomic_store32(&env->dbi_seqs[dbi], seq, mo_AcquireRelease);
+          osal_fence_producer();
+          item->next = defer_chain;
+          defer_chain = item;
+        } else {
+          eASSERT0(env, env->kvs[dbi].name.iov_len == 0);
+          eASSERT0(env, env->dbs_flags[dbi] == 0);
+        }
       }
     }
-  }
 
   if (locked) {
     size_t i = env->n_dbi;
@@ -23578,9 +25505,183 @@ int dbi_update(MDBX_txn *txn, bool commit) {
    * в deferred-free, при commit вложенной — долг отката переходит к родителю. */
   if (unlikely(txn->dbi_rename_undo != nullptr))
     dbi_rename_undo_discharge(env, txn, commit);
+  /* Отложенный undo переключения реестра при пересоздании таблицы: при abort
+   * прежние флаги и компараторы восстанавливаются, при commit вложенной —
+   * долг переходит к родителю, при commit базовой — переключение видимо. */
+  if (unlikely(txn->dbi_rebind_tracking != nullptr))
+    dbi_rebind_tracking_discharge(env, txn, commit);
   return MDBX_SUCCESS;
 }
 
+/* Нога пересоздания dbi_bind(): флаги различаются и задан MDBX_CREATE.
+ * Вынесена из dbi_bind() в __cold-хелпер: стековые cursor_couple_t не должны
+ * раздувать кадр dbi_bind() для всех вызывающих, включая lockfree-fastpath
+ * и псевдо-открытия MAIN_DBI/FREE_DBI. */
+static __cold int dbi_bind_recreate(MDBX_txn *txn, const size_t dbi, unsigned user_flags, MDBX_cmp_func keycmp,
+                                    MDBX_cmp_func datacmp) {
+  const MDBX_env *const env = txn->env;
+  const bool family_recreated = dbi_rebind_tracking_pending(txn, dbi);
+  bool record_absent = false;
+  if ((txn->dbi_state[dbi] & DBI_STALE) || family_recreated) {
+    eASSERT0(env, env->dbs_flags[dbi] & DB_VALID);
+    /* Присутствие записи проверяется tbl_fetch() напрямую, без
+     * dbi_gone(): отсутствие записи в снимке ещё не делает хэндл
+     * «погибшим» для всей семьи транзакций - хэндлы родителей остаются
+     * при своих снимках, а нечестного состояния (OLDEN) быть не должно
+     * ни у кого, пересоздание привязывает слот целиком. */
+    cursor_couple_t refresh_cx;
+    int err = tbl_fetch(txn, &refresh_cx.outer, dbi, &env->kvs[dbi].name, txn->dbs[dbi].flags);
+    if (unlikely(err != MDBX_SUCCESS && err != MDBX_NOTFOUND))
+      /* Отказ-ссылка (не MDBX_NOTFOUND) сама по себе не устанавливает
+       * отсутствие записи - и потому не является основанием восстановления
+       * здесь. Но когда у слота была метка drop'а, отсутствие установлено самим
+       * drop'ом (метку пишет mdbx_drop() этой же семьи транзакций): на пути
+       * ветки скана сброс/импорт сняли её, и отказ-ссылка доходит до выхода
+       * gone dbi_open_locked(), где форма drop'а восстанавливается по снятому
+       * снимку (slain_origin/family_bits); прямые вызывающие dbi_bind()
+       * доходят сюда с меткой ещё в состоянии - она не теряется. */
+      return err;
+    /* В пишущей транзакции отсутствие записи означает «таблица удалена в
+     * этой или в зафиксированной вложенной транзакции», serialization
+     * пишущих транзакций исключает остальные причины. */
+    record_absent = err == MDBX_NOTFOUND;
+    if (!record_absent) {
+      err = tbl_setup_ifneed(txn->env, &env->kvs[dbi], &txn->dbs[dbi]);
+      if (unlikely(err != MDBX_SUCCESS))
+        return err;
+      if (unlikely(dbi_changed(txn, dbi)))
+        return MDBX_BAD_DBI;
+      txn->dbi_state[dbi] &= (uint8_t)~DBI_STALE;
+    }
+  }
+
+  /* Запись существует в снимке транзакции с флагами реестра, и это не
+   * пересоздание этой семьи: таблица действительно существовала до
+   * обращения и пуста - пересоздание прежним образом, с немедленным
+   * переключением реестра и DBI_CREAT (abort такой транзакции закрывает
+   * слот). Для пересозданной семьёй записи этот путь недоступен: она
+   * обязана идти через tbl_rebind()/tbl_create() с undo-узлом, иначе
+   * abort оставил бы реестр с чужими флагами. */
+  if (!record_absent && !family_recreated &&
+      (txn->dbs[dbi].flags & DB_PERSISTENT_FLAGS) == (env->dbs_flags[dbi] & DB_PERSISTENT_FLAGS)) {
+    /* Пересоздание существующей пустой таблицы. */
+    eASSERT0(env, ((env->dbs_flags[dbi] ^ txn->dbs[dbi].flags) & DB_PERSISTENT_FLAGS) == 0);
+    eASSERT0(env, (txn->dbi_state[dbi] & (DBI_LINDO | DBI_VALID | DBI_STALE)) == (DBI_LINDO | DBI_VALID));
+    if (unlikely(txn->dbs[dbi].leaf_pages))
+      return /* FIXME: return extended info */ MDBX_INCOMPATIBLE;
+
+    /* Пересоздаём table если там пусто */
+    if (unlikely(txn->cursors[dbi]))
+      return MDBX_DANGLING_DBI;
+    eASSERT0(env, txn->dbs[dbi].height == 0 && txn->dbs[dbi].items == 0 && txn->dbs[dbi].root == P_INVALID);
+    int err = dbi_rebind(txn, dbi, user_flags, keycmp, datacmp);
+    if (unlikely(err != MDBX_SUCCESS)) {
+      txn->dbi_state[dbi] = DBI_LINDO;
+      txn->flags |= MDBX_TXN_ERROR;
+      return err;
+    }
+    txn->dbi_state[dbi] = DBI_LINDO | DBI_VALID | DBI_CREAT | DBI_DIRTY;
+    txn->flags |= MDBX_TXN_DIRTY;
+    return MDBX_SUCCESS;
+  }
+
+  /* Запись уже несёт запрашиваемые флаги (пересоздана этой семьёй, и не
+   * удалена после): обычное связывание - выполняет хвост dbi_bind(), о чём
+   * сигнализируем MDBX_RESULT_TRUE (внутренний маркер продолжения, не
+   * возвращается наружу mdbx_dbi_open()). Иначе - честное пересоздание
+   * таблицы, отсутствующей в снимке транзакции (удалённой в этой или в
+   * зафиксированной вложенной транзакции), либо пересозданной этой семьёй
+   * с иными флагами. */
+  if (!record_absent && ((txn->dbs[dbi].flags ^ user_flags) & DB_PERSISTENT_FLAGS) == 0) {
+    eASSERT0(env, (txn->dbi_state[dbi] & (DBI_LINDO | DBI_VALID)) == (DBI_LINDO | DBI_VALID));
+    return MDBX_RESULT_TRUE;
+  }
+
+  /* N_TREE-запись пишется сразу (tbl_create/tbl_rebind), а
+   * переключение реестра выполняется лишь после успеха: отказ не трогает
+   * реестр (лемма failed-open-keeps-env-handle-state). Переключение
+   * (новые компараторы и sequence) немедленно завершает чужие хэндлы
+   * прежней таблицы: курсоры всех транзакций разделяют компараторы слота
+   * и не могут читать прежний снимок новыми компараторами. Отложенный
+   * undo (dbi_rebind_tracking_t) восстанавливает прежний реестр при abort. */
+  if (unlikely(txn->cursors[dbi])) {
+    /* Висячие курсоры слота: ответ - MDBX_DANGLING_DBI, но слот обязан
+     * сохранить форму drop'а (см. dbi_bind_fail_slain()), иначе commit
+     * оставит DB_VALID-слот несуществующей таблицы. В checking-сборках
+     * сюда не дойти: висячие курсоры ловит eASSERT0 ветки скана
+     * dbi_open_locked() и импорт отвечает раньше. */
+    if (record_absent)
+      dbi_bind_fail_slain(txn, dbi);
+    return MDBX_DANGLING_DBI;
+  }
+  if (unlikely(txn->dbs[dbi].leaf_pages)) {
+    /* Непустая таблица отсутствующей в снимке записи быть не может (запись
+     * удалена вместе с деревом), но отказ обязан сохранить форму drop'а -
+     * как всякий выход честной ноги после установления отсутствия записи. */
+    if (record_absent)
+      dbi_bind_fail_slain(txn, dbi);
+    return /* FIXME: return extended info */ MDBX_INCOMPATIBLE;
+  }
+
+  dbi_rebind_tracking_t *undo = osal_malloc(sizeof(dbi_rebind_tracking_t));
+  if (unlikely(!undo)) {
+    /* Отказ alloc узла undo: для отсутствующей в снимке таблицы слот обязан
+     * закрыться на коммите - восстанавливаем метку drop'а (см.
+     * dbi_bind_fail_slain()), иначе commit оставит DB_VALID-слот
+     * несуществующей таблицы, а сохранившийся DBI_DIRTY позволил бы
+     * txn_basal_update_tbl_roots() вернуть запись (тихое воскрешение). */
+    if (record_absent)
+      dbi_bind_fail_slain(txn, dbi);
+    return MDBX_ENOMEM;
+  }
+  undo->next = (dbi_rebind_tracking_t *)txn->dbi_rebind_tracking;
+  undo->dbi = (unsigned)dbi;
+  undo->old_flags = (uint16_t)(env->dbs_flags[dbi] & DB_PERSISTENT_FLAGS);
+  undo->kcmp = env->kvs[dbi].clc.k.cmp;
+  undo->vcmp = env->kvs[dbi].clc.v.cmp;
+
+  int err;
+  if (record_absent) {
+    cursor_couple_t maind_cx;
+    err = cursor_init(&maind_cx.outer, txn, MAIN_DBI);
+    if (likely(err == MDBX_SUCCESS))
+      err = tbl_create(txn, &maind_cx.outer, dbi, &env->kvs[dbi].name, user_flags);
+  } else {
+    /* запись уже есть в этой транзакции с флагами предыдущего
+     * пересоздания: тело записи заменяется без изменения формы MAIN_DBI */
+    err = tbl_rebind(txn, dbi, user_flags);
+  }
+  if (unlikely(err != MDBX_SUCCESS)) {
+    osal_free(undo);
+    /* отказ tbl_create(): таблица отсутствует в снимке, слот обязан
+     * закрыться на коммите (см. dbi_bind_fail_slain()); для живой записи
+     * (tbl_rebind) метка не нужна */
+    if (record_absent)
+      dbi_bind_fail_slain(txn, dbi);
+    return err;
+  }
+
+  err = dbi_rebind(txn, dbi, user_flags, keycmp, datacmp);
+  if (unlikely(err != MDBX_SUCCESS)) {
+    osal_free(undo);
+    if (record_absent)
+      dbi_bind_fail_slain(txn, dbi);
+    else
+      txn->dbi_state[dbi] = DBI_LINDO;
+    txn->flags |= MDBX_TXN_ERROR;
+    return err;
+  }
+
+  undo->post_seq = atomic_load32(&env->dbi_seqs[dbi], mo_AcquireRelease);
+  txn->dbi_rebind_tracking = undo;
+  /* биты «новой таблицы» семьи сохраняются: созданная здесь таблица
+   * обязана закрыть слот на abort (DBI_CREAT), как и любой другой
+   * след этой транзакции, иначе abort оставил бы в реестре слот
+   * несуществующей таблицы. */
+  txn->dbi_state[dbi] = DBI_LINDO | DBI_VALID | DBI_DIRTY | (txn->dbi_state[dbi] & (DBI_CREAT | DBI_FRESH));
+  txn->flags |= MDBX_TXN_DIRTY;
+  return MDBX_SUCCESS;
+}
 int dbi_bind(MDBX_txn *txn, const size_t dbi, unsigned user_flags, MDBX_cmp_func keycmp, MDBX_cmp_func datacmp) {
   const MDBX_env *const env = txn->env;
   eASSERT0(env, dbi < txn->n_dbi && dbi < env->n_dbi);
@@ -23611,46 +25712,24 @@ int dbi_bind(MDBX_txn *txn, const size_t dbi, unsigned user_flags, MDBX_cmp_func
     /* flags are differs, check other conditions */
     if (((!keycmp || keycmp == env->kvs[dbi].clc.k.cmp) && (!datacmp || datacmp == env->kvs[dbi].clc.v.cmp)) &&
         (user_flags & MDBX_DB_ACCEDE) != 0) {
+      /* ACCEDE связывает хэндл с флагами реестра. Если снимок транзакции
+       * несёт иные флаги (пересоздание таблицы ещё не стало видимым), хэндл
+       * оказался бы привязан к прежнему дереву новыми компараторами
+       * реестра - отвечаем отказом вместо молчаливой порчи. */
+      if (unlikely((txn->dbs[dbi].flags & DB_PERSISTENT_FLAGS) != (env->dbs_flags[dbi] & DB_PERSISTENT_FLAGS)))
+        return /* FIXME: return extended info */ MDBX_INCOMPATIBLE;
       user_flags = env->dbs_flags[dbi] & DB_PERSISTENT_FLAGS;
     } else if ((user_flags & MDBX_CREATE) == 0)
       return /* FIXME: return extended info */ MDBX_INCOMPATIBLE;
     else {
-      if (txn->dbi_state[dbi] & DBI_STALE) {
-        eASSERT0(env, env->dbs_flags[dbi] & DB_VALID);
-        int err = tbl_refresh(txn, dbi);
-        if (unlikely(err != MDBX_SUCCESS && err != MDBX_NOTFOUND))
-          return err;
-      }
-      eASSERT0(env, ((env->dbs_flags[dbi] ^ txn->dbs[dbi].flags) & DB_PERSISTENT_FLAGS) == 0);
-      eASSERT0(env, (txn->dbi_state[dbi] & (DBI_LINDO | DBI_VALID | DBI_STALE)) == (DBI_LINDO | DBI_VALID));
-      if (unlikely(txn->dbs[dbi].leaf_pages))
-        return /* FIXME: return extended info */ MDBX_INCOMPATIBLE;
-
-      /* Пересоздаём table если там пусто */
-      if (unlikely(txn->cursors[dbi]))
-        return MDBX_DANGLING_DBI;
-      env->dbs_flags[dbi] = DB_POISON;
-      atomic_store32(&env->dbi_seqs[dbi], dbi_seq_next(env, dbi), mo_AcquireRelease);
-
-      const uint32_t seq = dbi_seq_next(env, dbi);
-      const uint16_t db_flags = user_flags & DB_PERSISTENT_FLAGS;
-      eASSERT0(env, txn->dbs[dbi].height == 0 && txn->dbs[dbi].items == 0 && txn->dbs[dbi].root == P_INVALID);
-      env->kvs[dbi].clc.k.cmp = keycmp;
-      env->kvs[dbi].clc.v.cmp = datacmp;
-      txn->dbs[dbi].flags = db_flags;
-      txn->dbs[dbi].dupfix_size = 0;
-      if (unlikely(tbl_setup(env, &env->kvs[dbi], &txn->dbs[dbi]))) {
-        txn->dbi_state[dbi] = DBI_LINDO;
-        txn->flags |= MDBX_TXN_ERROR;
-        return MDBX_PROBLEM;
-      }
-
-      env->dbs_flags[dbi] = (uint8_t)db_flags | DB_VALID;
-      atomic_store32(&env->dbi_seqs[dbi], seq, mo_AcquireRelease);
-      txn->dbi_seqs[dbi] = seq;
-      txn->dbi_state[dbi] = DBI_LINDO | DBI_VALID | DBI_CREAT | DBI_DIRTY;
-      txn->flags |= MDBX_TXN_DIRTY;
-      return MDBX_SUCCESS;
+      /* flags are differs, and MDBX_CREATE is set: the re-create leg.
+       * Вынесена в __cold-хелпер: её стековые cursor_couple_t не должны
+       * раздувать кадр dbi_bind() для всех вызывающих, включая
+       * lockfree-fastpath и псевдо-открытия MAIN_DBI/FREE_DBI. */
+      const int rc = dbi_bind_recreate(txn, dbi, user_flags, keycmp, datacmp);
+      if (likely(rc != MDBX_RESULT_TRUE))
+        return rc;
+      /* запись уже несёт запрашиваемые флаги: обычное связывание - хвост ниже */
     }
   }
 
@@ -23736,6 +25815,21 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
 
   tASSERT0(txn, env->kvs[MAIN_DBI].clc.k.cmp);
   defer_free_item_t *clone = nullptr;
+  /* The slot found by the name scan is a foreign, live one: the failures of the scan-found leg must not
+   * touch its registry state (see the gone label). The claim is set when this call allocates a fresh or
+   * a released slot, whose poison/name/sequence writes the bailout must roll back. */
+  bool slot_claimed = false;
+  /* The drop's shape of the name-matched slot, saved before dbi_check() and the scan-branch reset
+   * rewrite the transaction's state: every error exit of this leg (the gone label, and the create:
+   * leg's bailout) restores DBI_SLAIN plus the family bits, so the commit closes the slot of the
+   * dropped table and the abort closes the slot of a table created in this transaction family
+   * (the issue https://github.com/Mithril-mine/libmdbx-devel/issues/1003 class). A SLAIN mark is
+   * always this family's own recorded drop (mdbx_drop()), never a hypothesis about the snapshot,
+   * so the restoration is sound for every refusal on the way - the absent record is established
+   * by the drop itself, not by the fetch. False/zero until a name match, and the scan never
+   * continues past a match - the bailout of the claimed slots always sees the untouched pair. */
+  uint8_t family_bits = 0;
+  bool slain_origin = false;
 
   size_t slot = env->n_dbi;
   /* Is the DB already open? */
@@ -23747,33 +25841,39 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
     }
     if (env->kvs[MAIN_DBI].clc.k.cmp(&name, &env->kvs[scan].name) == 0) {
       slot = scan;
+      /* The drop's shape is saved before dbi_check(): its lazy import rewrites the state
+       * (DBI_OLDEN without the family bits) when the slot's sequence has drifted. */
+      family_bits = txn->dbi_state[slot] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY);
+      slain_origin = (txn->dbi_state[slot] & DBI_SLAIN) != 0;
       rc = dbi_check(txn, slot);
       if (unlikely(rc != MDBX_SUCCESS)) {
         if (rc != MDBX_BAD_DBI)
           goto gone;
-        switch (txn->dbi_state[slot]) {
-        default:
-          goto gone;
-        case DBI_SLAIN | DBI_LINDO:
-        case DBI_SLAIN | DBI_OLDEN | DBI_LINDO:
-          /* таблица была удалена в этой или в зафиксированной дочерней транзакции */
+        if (txn->dbi_state[slot] & DBI_SLAIN) {
+          /* таблица была удалена в этой или в зафиксированной дочерней транзакции;
+           * метка может быть в композиции с CREAT|FRESH|DIRTY родителя - таблица,
+           * созданная в этой семье, удалена в зафиксированной вложенной */
           if ((user_flags & MDBX_CREATE) == 0) {
             rc = MDBX_NOTFOUND;
             goto gone;
           }
-          break;
-        case DBI_OLDEN | DBI_LINDO:
-          /* хендл использовался, стал невалидным, но теперь явно пере-открывается */
-          break;
-        case DBI_LINDO:
-          /* хендл был инициализирован в дочерней транзакции, но она была прервана */
-          break;
+        } else if (txn->dbi_state[slot] != (DBI_OLDEN | DBI_LINDO) && txn->dbi_state[slot] != DBI_LINDO) {
+          goto gone;
         }
         eASSERT0(env, !txn->cursors[slot]);
-        txn->dbi_state[slot] = DBI_LINDO;
+        /* биты «новой таблицы» семьи сохраняются: пересоздание в этой же
+         * транзакции не должно терять сведения о созданной здесь таблице,
+         * иначе её abort оставит слот незакрытым */
+        txn->dbi_state[slot] = DBI_LINDO | (txn->dbi_state[slot] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY));
         txn->dbi_seqs[slot] = 0;
         rc = dbi_import(txn, slot);
         if (unlikely(rc != MDBX_SUCCESS))
+          /* Сброс выше и импорт стёрли метку drop'а на пути к связыванию:
+           * форма drop'а (SLAIN + биты семьи, снятые до сброса) восстанавливается
+           * единым образом на выходе gone ниже - как и для всех прочих отказов
+           * этой ноги. dbi_bind_fail_slain() покрывает те же выходы для
+           * вызывающих dbi_bind() без сброса ветки скана - там метка ещё
+           * в состоянии и не требует восстановления. */
           goto gone;
       }
 
@@ -23798,8 +25898,22 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
         rc = dbi_open_locked_fetch_main(txn, maindb_cx, slot, &name, user_flags);
       }
 
-      if (likely(rc == MDBX_SUCCESS))
+      if (likely(rc == MDBX_SUCCESS)) {
+        if (unlikely((user_flags & MDBX_DB_ACCEDE) != 0 &&
+                     (txn->dbs[slot].flags & DB_PERSISTENT_FLAGS) != (env->dbs_flags[slot] & DB_PERSISTENT_FLAGS)))
+          /* ACCEDE + запись снимка с иными флагами, чем в реестре: см. dbi_bind().
+           * tbl_fetch() загрузил тело записи в кэш хэндла - помечаем хэндл
+           * «погибшим» для этой транзакции, чтобы не оставлять кэш,
+           * разошедшийся с реестром. */
+          return dbi_gone(txn, slot, MDBX_INCOMPATIBLE);
+        /* The fetch above has refreshed the handle's cache from this transaction's snapshot:
+         * discharge the lazy import's stale mark, as the MDBX_ENABLE_DBI_LOCKFREE fastpath
+         * of dbi_open() does on the same outcome - an option changes the cost, not the
+         * semantics (a leftover DBI_STALE would send mdbx_dbi_flags_ex() of a just opened
+         * handle to the snapshot lookup, which refuses a parked transaction). */
+        txn->dbi_state[slot] -= DBI_STALE;
         goto done;
+      }
 
       if (rc == MDBX_NOTFOUND && (user_flags & MDBX_CREATE)) {
         name = env->kvs[scan].name;
@@ -23807,7 +25921,38 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
       }
 
     gone:
-      *defer_chain = dbi_close_locked(env, (MDBX_dbi)slot);
+      /* Every arrival here is from the scan above, i.e. the slot was found by its name with the DB_VALID
+       * registry state: a foreign, live slot that this call does not own. A failed open must leave the
+       * environment's handle state untouched (the failed-open-keeps-env-handle-state lemma of
+       * docs/engineering/libmdbx-invariants.md): whatever this attempt wrote, it wrote to the transaction's
+       * own copy only - dbi_import() and the scan-branch resets wrote txn->dbi_state/txn->dbi_seqs/
+       * txn->dbs[slot].flags, tbl_fetch() wrote txn->dbs[slot] before its own validation - and
+       * dbi_close_locked() rolls none of that back (it only clears the registry's slot). Closing the slot
+       * here would break every other holder of the handle: their next touch answers MDBX_BAD_DBI, and the
+       * slot is free for a re-allocation under the same number. This covers every failure code that
+       * reaches this label with the registry state intact: the MDBX_INCOMPATIBLE/EINVAL answers of
+       * dbi_bind() (other flags or comparators), the absent-table MDBX_NOTFOUND (the record is absent from
+       * this transaction's snapshot, the codes of
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/630), the snapshot-refusal codes of
+       * tbl_fetch(), the dangling-cursor and the slain-handle answers - the drop of THIS transaction
+       * postpones the slot release to its commit (mdbx_drop()), so the slot is alive here regardless of
+       * the DBI_SLAIN mark (the released-slot damage of
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/987). The same holds for the re-create leg of
+       * dbi_bind() (a drop in the same transaction + an open with MDBX_CREATE and other flags, the defect of
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/1003): the honest re-creation writes the N_TREE
+       * record (tbl_create/tbl_rebind) before any registry write, so its failures - the record-write refusals
+       * and the out-of-memory of the rebind-undo node - arrive here with the registry state intact, and only
+       * the successful re-creation switches the registry (dbi_rebind()). */
+      if (slain_origin)
+        /* The reset above and/or the lazy import stripped the drop's mark on the way to the bind
+         * (the arrivals before the reset still carry it - the rewrite below is the same shape):
+         * restore what mdbx_drop() left, so the commit closes the slot of the dropped table and
+         * the abort closes the slot of a table created in this family. This single point covers
+         * every error exit of the leg after the reset - the import's refusal, dbi_bind()'s
+         * comparator-tail MDBX_EINVAL and its re-create leg's refusals, and the fetch's
+         * snapshot-refusal codes - dbi_bind_fail_slain() is the same restoration for the direct
+         * dbi_bind() callers whose state still carries the mark. */
+        txn->dbi_state[slot] = (txn->dbi_state[slot] & (DBI_LINDO | DBI_OLDEN)) | DBI_SLAIN | family_bits;
       return rc;
     }
   }
@@ -23819,6 +25964,11 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
   if (env->n_dbi == slot)
     eASSERT0(env, !env->dbs_flags[slot] && !env->kvs[slot].name.iov_len && !env->kvs[slot].name.iov_base);
 
+  /* From here the slot is claimed by this call: the poison, the sequence bump, the name reset and the
+   * possible n_dbi growth below are this call's own writes to the registry, which the bailout must roll
+   * back. The scan-found slots above are foreign and live - their registry state belongs to their
+   * holders and is never touched on a failure (see the gone label). */
+  slot_claimed = true;
   env->dbs_flags[slot] = DB_POISON;
   atomic_store32(&env->dbi_seqs[slot], dbi_seq_next(env, slot), mo_AcquireRelease);
   memset(&env->kvs[slot], 0, sizeof(env->kvs[slot]));
@@ -23866,9 +26016,12 @@ create:
   else
     eASSERT0(env, env->dbs_flags[slot] == (DB_VALID | (user_flags & DB_PERSISTENT_FLAGS)) &&
                       env->dbs_flags[slot] == (DB_VALID | txn->dbs[slot].flags) &&
-                      txn->dbi_state[slot] == (DBI_LINDO | DBI_VALID | DBI_STALE));
+                      (txn->dbi_state[slot] & ~(DBI_CREAT | DBI_FRESH | DBI_DIRTY)) ==
+                          (uint8_t)(DBI_LINDO | DBI_VALID | DBI_STALE));
   eASSERT0(env, !txn->cursors[slot]);
-  txn->dbi_state[slot] = dbi_state;
+  /* для клонов слот заявлен этим вызовом и битов «новой таблицы» семьи не
+   * несёт; для повторного создания на слоте из ветки скана сохраняем их */
+  txn->dbi_state[slot] = dbi_state | (clone ? 0 : (txn->dbi_state[slot] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY)));
   if (clone) {
     env->dbs_flags[slot] = (uint8_t)txn->dbs[slot].flags;
     rc = dbi_bind(txn, slot, user_flags, keycmp, datacmp);
@@ -23892,13 +26045,29 @@ done:
   return MDBX_SUCCESS;
 
 bailout:
-  txn->dbi_state[slot] &= DBI_LINDO | DBI_OLDEN;
-  env->dbs_flags[slot] = 0;
-  if (clone) {
-    eASSERT0(env, !txn->cursors[slot] && !env->kvs[slot].name.iov_len && !env->kvs[slot].name.iov_base);
-    env->kvs[slot].name = name;
+  /* The txn-side marks of the failed attempt: a slot this call claimed (a fresh or a released one) is
+   * reset to its pre-open shape; a slot this call did not claim - the re-create via the scan's
+   * SLAIN+CREATE leg - keeps the DBI_SLAIN mark plus the family bits saved before the reset: the
+   * scan-branch reset and dbi_import() overwrite the state on the way to tbl_create(), so the bailout
+   * sets them back, and the next mdbx_dbi_open() by the same name in this transaction answers the
+   * slain-handle codes (MDBX_NOTFOUND without MDBX_CREATE, a fresh re-create attempt with it), while
+   * the abort still closes the slot of a table created in this family (DBI_CREAT). */
+  txn->dbi_state[slot] =
+      (txn->dbi_state[slot] & (DBI_LINDO | DBI_OLDEN)) | (slot_claimed ? 0 : DBI_SLAIN) | family_bits;
+  if (slot_claimed) {
+    /* The claimed (fresh/free) slot: roll this call's own registry writes back - the poison is cleared
+     * and the name is restored for dbi_close_locked() to release the slot via the defer chain. With
+     * clone == nullptr the name was never stored (it is assigned only under the clone), so
+     * dbi_close_locked() finds no name and does nothing: the sequence bump and the possible n_dbi growth
+     * remain - harmless for an unnamed free slot. A foreign slot found by the name scan keeps its
+     * registry state: its holders must keep the handle (see the gone label). */
+    env->dbs_flags[slot] = 0;
+    if (clone) {
+      eASSERT0(env, !txn->cursors[slot] && !env->kvs[slot].name.iov_len && !env->kvs[slot].name.iov_base);
+      env->kvs[slot].name = name;
+    }
+    *defer_chain = dbi_close_locked(env, (MDBX_dbi)slot);
   }
-  *defer_chain = dbi_close_locked(env, (MDBX_dbi)slot);
   return rc;
 }
 
@@ -23986,22 +26155,18 @@ int dbi_open(MDBX_txn *txn, const MDBX_val *const name, unsigned user_flags, MDB
     if (unlikely(rc != MDBX_SUCCESS)) {
       if (rc != MDBX_BAD_DBI)
         return rc;
-      switch (txn->dbi_state[slot]) {
-      default:
-        return rc;
-      case DBI_SLAIN | DBI_LINDO:
-      case DBI_SLAIN | DBI_OLDEN | DBI_LINDO:
-        /* таблица была удалена в этой или в зафиксированной дочерней транзакции */
+      if (txn->dbi_state[slot] & DBI_SLAIN) {
+        /* таблица была удалена в этой или в зафиксированной дочерней транзакции,
+         * метка может быть в композиции с битами «новой таблицы» семьи */
         if ((user_flags & MDBX_CREATE) == 0)
           return MDBX_NOTFOUND;
         goto slowpath_locking;
-      case DBI_OLDEN | DBI_LINDO:
-        /* хендл использовался, стал невалидным, но теперь явно пере-открывается */
-        goto slowpath_locking;
-      case DBI_LINDO:
-        /* хендл был инициализирован в дочерней транзакции, но она была прервана */
-        goto slowpath_locking;
       }
+      if (txn->dbi_state[slot] != (DBI_OLDEN | DBI_LINDO) && txn->dbi_state[slot] != DBI_LINDO)
+        return rc;
+      /* хендл использовался, стал невалидным, но теперь явно пере-открывается,
+       * либо был инициализирован в дочерней транзакции, но она была прервана */
+      goto slowpath_locking;
     }
 
     if (unlikely(snap.sequence != atomic_load32(&env->dbi_seqs[slot], mo_AcquireRelease) ||
@@ -24020,12 +26185,20 @@ int dbi_open(MDBX_txn *txn, const MDBX_val *const name, unsigned user_flags, MDB
       rc = tbl_fetch(txn, &cx.outer, slot, name, user_flags);
       if (unlikely(rc != MDBX_SUCCESS)) {
         /* таблица отсутствует, её нужно создавать (если запрос с MDBX_CREATE),
-         * либо освобождать слот; при этом fastpath_slot остаётся сброшенным,
-         * чтобы медленный путь повторил поиск и вернул реальную ошибку */
+         * либо отвечать ошибкой, не освобождая слот; при этом fastpath_slot
+         * остаётся сброшенным, чтобы медленный путь повторил поиск и вернул
+         * реальную ошибку */
         if (rc == MDBX_NOTFOUND && (user_flags & MDBX_CREATE))
           fastpath_slot = slot;
         goto slowpath_locking;
       }
+      if (unlikely((user_flags & MDBX_DB_ACCEDE) != 0 &&
+                   ((txn->dbs[slot].flags ^ snap.flags) & DB_PERSISTENT_FLAGS) != 0))
+        /* ACCEDE + запись снимка с иными флагами, чем в реестре: см. dbi_bind().
+         * tbl_fetch() загрузил тело записи в кэш хэндла - помечаем хэндл
+         * «погибшим» для этой транзакции (конвенция отсутствующей в снимке
+         * таблицы), чтобы не оставлять кэш, разошедшийся с реестром. */
+        return dbi_gone(txn, slot, MDBX_INCOMPATIBLE);
       txn->dbi_state[slot] -= DBI_STALE;
     }
     *dbi = (MDBX_dbi)slot;
@@ -24234,8 +26407,7 @@ uint64_t defrag_result(dfc_t *dfc, MDBX_defrag_result_t *out, uint64_t now_cache
 
 static bool defrag_gc_empty(const dfc_t *dfc) { return dfc->txn->dbs[FREE_DBI].items == 0; }
 
-static uint64_t defrag_notify(dfc_t *dfc) {
-  uint64_t now_cache = 0;
+static uint64_t defrag_notify(dfc_t *dfc, uint64_t now_cache) {
   if (dfc->user_callback) {
     MDBX_defrag_result_t progress;
     now_cache = defrag_result(dfc, &progress, now_cache);
@@ -24261,10 +26433,10 @@ static void defrag_stumble(dfc_t *dfc, const da_t *at, defrag_stumble_kind_t kin
          "[%u], because %s%" PRIi64 "%s.",
          dfc->cycle, dfc->cycle_pages_moved, dfc->cycle_pages_scheduled, at->key_or_pgno, at->npages, reason_prefix,
          reason_value, reason_suffix);
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
 }
 
-void defrag_milestone(dfc_t *dfc) { defrag_notify(dfc); }
+void defrag_milestone(dfc_t *dfc, uint64_t now_cache) { defrag_notify(dfc, now_cache); }
 
 /* The walk has done what it can in this cycle and has met no obstacle: it goes on from here in the next cycle, after
  * the scheduled pages are moved and committed. */
@@ -24272,17 +26444,18 @@ static void defrag_wait_next_cycle(dfc_t *dfc, const char *reason_prefix, pgno_t
                                    const char *reason_suffix) {
   NOTICE("defragmentation cycle %u (moved %+i pages, %+i scheduled), %s%" PRIaPGNO "%s, continue on the next cycle",
          dfc->cycle, dfc->cycle_pages_moved, dfc->cycle_pages_scheduled, reason_prefix, reason_value, reason_suffix);
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   dfc->stumble_pgno = 0;
   dfc->stumble_span = 0;
   dfc->stumble_kind = defrag_stumble_obstacle;
 }
 
-static void defrag_progress(dfc_t *dfc, size_t progress_increment) {
-  uint64_t now_cache = (progress_increment && ((dfc->progress_counter += progress_increment) & dfc->notify_watchmask))
-                           ? 0
-                           : defrag_notify(dfc);
-
+/* The checks of the progress, by the state alone: no progress is counted and no
+ * notification is given - the walk's exit re-runs them where no checkpoint
+ * follows (https://github.com/Mithril-mine/libmdbx-devel/issues/697). The
+ * reached time limit is named however the walk ends: the check runs at the
+ * checkpoints and at the exit alike, over the reasons named before. */
+MDBX_INTERNAL void defrag_name_limits(dfc_t *dfc, uint64_t now_cache) {
   if (dfc->stopping_reasons < MDBX_defrag_discontinued && dfc->txn) {
     /* достижение цели "enough" сообщает об остановке, но с учётом минимального
      * времени, которое должно быть потрачено; заметим, что достижимость края
@@ -24290,10 +26463,19 @@ static void defrag_progress(dfc_t *dfc, size_t progress_increment) {
     if (dfc->defrag_enough >= dfc->txn->geo.first_unallocated &&
         (!dfc->wallclock_atleast || (now_cache = defrag_now(now_cache)) >= dfc->wallclock_atleast))
       dfc->stopping_reasons |= MDBX_defrag_enough_threshold;
-    /* лимит времени проверяется безусловно, независимо от достижимости целей */
-    if (dfc->wallclock_detent && (now_cache = defrag_now(now_cache)) >= dfc->wallclock_detent)
-      dfc->stopping_reasons |= MDBX_defrag_time_limit;
   }
+  /* лимит времени проверяется безусловно - независимо от достижимости целей и
+   * уже названных причин: названное прежде не затирается, а достигнутый лимит
+   * называется при любом исходе */
+  if (dfc->wallclock_detent && (now_cache = defrag_now(now_cache)) >= dfc->wallclock_detent)
+    dfc->stopping_reasons |= MDBX_defrag_time_limit;
+}
+
+static void defrag_progress(dfc_t *dfc, size_t progress_increment) {
+  uint64_t now_cache = (progress_increment && ((dfc->progress_counter += progress_increment) & dfc->notify_watchmask))
+                           ? 0
+                           : defrag_notify(dfc, 0);
+  defrag_name_limits(dfc, now_cache);
 }
 
 static bool defrag_should_continue(dfc_t *dfc, size_t progress_increment) {
@@ -25089,7 +27271,7 @@ int defrag_cycle(dfc_t *dfc) {
   if (unlikely(rc != MDBX_SUCCESS))
     return rc;
 
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   rc = txn_basal_update_tbl_roots(txn);
   if (unlikely(rc != MDBX_SUCCESS))
     return rc;
@@ -25123,7 +27305,7 @@ int defrag_cycle(dfc_t *dfc) {
   if (unlikely(rc != MDBX_SUCCESS))
     return rc;
 
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   uint64_t score = defrag_score(dfc, dfc->txn->geo.first_unallocated);
   VERBOSE("after-%s: %u => %u (%i), GC-score %" PRIu64, "GC-clean", dfc->before_defrag, dfc->txn->geo.first_unallocated,
           dfc->before_defrag - dfc->txn->geo.first_unallocated, score);
@@ -25215,12 +27397,12 @@ int defrag_cycle(dfc_t *dfc) {
     return MDBX_SUCCESS;
 
   if (!dfc->cycle) {
-    defrag_milestone(dfc);
+    defrag_milestone(dfc, 0);
     dfc->progress_counter = 0;
     dfc->cycle = 1;
   }
   dfc->cycle_preprogress = (pgno_t)dfc->progress_counter;
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   ASSERT(dfc->cycle_pages_scheduled == 0 && dfc->cycle_pages_moved == 0);
 
   /* После сортировки в начале массива dfc->arcs[] располагается некоторое количество пар целевая-родительская
@@ -25392,12 +27574,12 @@ int defrag_cycle(dfc_t *dfc) {
      *     только large/overflow-страницами.
      *  3. Для каждой large/overflow-странице пытаемся найти наиболее подходящую последовательность свободных страниц,
      *     а при отсутствии подготавливаем интервал свободных страниц для перемещения на следующем цикле. */
-    defrag_milestone(dfc);
+    defrag_milestone(dfc, 0);
     for (da_t *i = lp ? lp : begin;
          !defrag_discontinued(dfc) && i != end && dfc->largepage_amountleft &&
          pnl_size(dfc->txn->wr.repnl) > dfc->largepage_amountleft && i->key_or_pgno > dfc->remapped_edge &&
          i->key_or_pgno > MDBX_PNL_LEAST(dfc->txn->wr.repnl);
-         defrag_milestone(dfc), ++i) {
+         defrag_milestone(dfc, 0), ++i) {
       if (!i->mapped && i->npages > 1) {
         ASSERT(dfc->largepage_amountleft >= i->npages);
         if (i != lp) {
@@ -25437,7 +27619,7 @@ int defrag_cycle(dfc_t *dfc) {
   }
 
   score = defrag_score(dfc, dfc->defrag_edge);
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   VERBOSE("after-%s: %u => %u (%i), GC-score %" PRIu64, "tree-sift", dfc->before_defrag, dfc->defrag_edge,
           dfc->before_defrag - dfc->defrag_edge, score);
   if (dfc->lp_reserve) {
@@ -25465,7 +27647,7 @@ int defrag_cycle(dfc_t *dfc) {
     }
   }
 
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   if (rc != MDBX_SUCCESS) {
     txn->flags |= MDBX_TXN_ERROR;
     return rc;
@@ -25473,6 +27655,7 @@ int defrag_cycle(dfc_t *dfc) {
 
   ASSERT(dfc->cycle_pages_scheduled == dfc->cycle_pages_moved);
   if (dfc->cycle_pages_moved) {
+    /* @anchor: defrag-cycle-tables-poor */
     dfc->total_pages_moved += dfc->cycle_pages_moved;
     TXN_FOREACH_DBI_ALL(txn, dbi) {
       if ((txn->dbi_state[dbi] & (DBI_VALID | DBI_LINDO | DBI_STALE)) == (DBI_VALID | DBI_LINDO) &&
@@ -25493,7 +27676,7 @@ int defrag_cycle(dfc_t *dfc) {
   }
 
   score = defrag_score(dfc, dfc->txn->geo.first_unallocated);
-  defrag_milestone(dfc);
+  defrag_milestone(dfc, 0);
   VERBOSE("after-%s: %u => %u (%i), GC-score %" PRIu64, "move-pages", dfc->before_defrag, txn->geo.first_unallocated,
           dfc->before_defrag - txn->geo.first_unallocated, score);
 
@@ -26227,6 +28410,13 @@ void txn_dpl_clear(MDBX_txn *txn) {
   }
 }
 
+/* the alias machinery is defined below; in an option-on build (MDBX_META_RW_ALIAS) dxb_setup()
+ * creates it before any other meta write, and the pre-held slot comes from dxb_setup() itself,
+ * reserved before the main mmap */
+__cold static int meta_rw_alias_setup(MDBX_env *env, void *preheld_span);
+__cold static size_t meta_rw_prehold_bytes(const MDBX_env *env);
+__cold static uintptr_t meta_rw_secret_mint(const MDBX_env *env);
+
 int dxb_msync(const MDBX_env *env, size_t length_pages, enum osal_syncmode_bits mode_bits) {
   if (MDBX_ENABLE_PGOP_STAT)
     env->lck->pgops.msync.weak += (MDBX_MMAP_NEEDS_JOLT || mode_bits > MDBX_SYNC_NONE);
@@ -26475,19 +28665,31 @@ void dxb_sanitize_tail(MDBX_env *env, MDBX_txn *txn) {
     if (env->pid != osal_getpid()) {
       /* resurrect after fork */
       return;
-    } else if ((env->flags & MDBX_RDONLY) != 0 || !env->basal_txn) {
+    } else if ((env->flags & MDBX_RDONLY) != 0) {
       /* read-only mode, no write-txn, no wlock mutex */
       last = NUM_METAS;
-    } else if ((env->flags & MDBX_NOSTICKYTHREADS) ? (env->basal_txn->owner != 0)
-                                                   : (env->basal_txn->owner == osal_thread_self())) {
-      /* inside write-txn */
-      last = meta_recent(env, &env->basal_txn->wr.troika).ptr_v->geometry.first_unallocated;
+    } else if (env->basal_txn && env->basal_txn->owner == osal_thread_self()) {
+      /* this thread owns the write lock (its own write txn or a manual
+       * mdbx_txn_lock()), so no writer can be mid-commit concurrently: a
+       * fresh tap is race-free here and current even when no txn is live and
+       * the stored troika is stale (mdbx_txn_lock() pins the write lock
+       * outside any txn, so basal_txn->wr.troika may date the last begin) */
+      const troika_t tap = meta_tap(env);
+      last = meta_recent(env, &tap).ptr_v->geometry.first_unallocated;
     } else if (lck_txn_lock(env, true) == MDBX_SUCCESS) {
-      /* no write-txn */
+      /* the write lock is free, so no write txn is live: the readers' edges
+       * bound every live snapshot and NUM_METAS is the safe poison bound */
       last = NUM_METAS;
       should_unlock = true;
     } else {
-      /* write txn is running, therefore shouldn't poison any memory range */
+      /* a write txn is live on another thread: its snapshot pages above the
+       * readers' edges are already unpoisoned by its begin and will be
+       * re-poisoned at its own end (same-thread), so there is nothing to do.
+       * The liveness could not be decided here without the lock: both
+       * env->basal_txn and the troika are mutated by the writer concurrently,
+       * and poisoning by a stale foreign-thread view covers the writer's
+       * snapshot pages (the bogus "unknown-crash" wild-pointer reads, see
+       * https://github.com/Mithril-mine/libmdbx/issues/380) */
       return;
     }
 
@@ -26513,7 +28715,8 @@ void dxb_sanitize_tail(MDBX_env *env, MDBX_txn *txn) {
  * the over-envelope geometry is refused cleanly with MDBX_INCOMPATIBLE -
  * the same way an EINVAL from mdbx_env_set_geometry() is reported for the
  * other geometry incompatibilities. Both geometry-from-db branches of
- * dxb_setup() share this formation and these limits (issue #636). */
+ * dxb_setup() share this formation and these limits (issue https://github.com/Mithril-mine/libmdbx-devel/issues/636).
+ */
 static int geometry_from_db_bytes(const meta_t *meta, uint64_t geo_bytes[5]) {
   const uint64_t pagesize64 = meta->pagesize;
   const uint64_t geo_pgno[] = {
@@ -26692,10 +28895,9 @@ __cold int dxb_setup(MDBX_env *env, const int lck_rc, const mdbx_mode_t mode_bit
   } else {
     /* geo-params are not pre-configured by user, get current values from
      * the meta: the same 64-bit formation and the host-envelope check as
-     * the first branch (geometry_from_db_bytes(), issue #636), then the OS
-     * granularity ceil through the pgno_ceil2os_bytes64() twin of
-     * pgno_ceil2os_bytes(), whose size_t arithmetic would wrap exactly the
-     * over-envelope products being refused. */
+     * the first branch (geometry_from_db_bytes(), issue https://github.com/Mithril-mine/libmdbx-devel/issues/636), then
+     * the OS granularity ceil through the pgno_ceil2os_bytes64() twin of pgno_ceil2os_bytes(), whose size_t arithmetic
+     * would wrap exactly the over-envelope products being refused. */
     uint64_t geo_bytes[5];
     err = geometry_from_db_bytes(&header, geo_bytes);
     if (unlikely(err != MDBX_SUCCESS))
@@ -26756,10 +28958,57 @@ __cold int dxb_setup(MDBX_env *env, const int lck_rc, const mdbx_mode_t mode_bit
   const bool readahead =
       !(env->flags & MDBX_NORDAHEAD) && mdbx_is_readahead_reasonable(allocated_bytes, 0) == MDBX_RESULT_TRUE;
 
+  /* The alias machinery below (the secret's mint, the pre-held slot, the alias itself) exists
+   * under the MDBX_META_RW_ALIAS build option alone: with the option off (the default) nothing
+   * of it is created, meta_rw.scrambled stays zero and the meta commits run the master's
+   * two-write pwrite protocol (dxb_pwrite_meta_draft_then_commit()). The option is a compile-time
+   * constant, so the gate folds away and costs nothing in the option-off builds. env->flags is
+   * final here (the ACCEDE pickup and the mode-flags setup precede dxb_setup()), so one local
+   * serves all three gates below. */
+  const bool alias_option_applies = MDBX_META_RW_ALIAS && (env->flags & (MDBX_RDONLY | MDBX_WRITEMAP)) == 0;
+  /* The alias's secret is minted BEFORE the main mmap, for the OS entropy sources leave mapped
+   * regions behind: on Windows the CoCreateGuid/the CryptoAPI calls map their backing sections,
+   * and the CI dump of a refused geometry raise shows exactly such regions (COMMIT PAGE_READONLY
+   * MEM_MAPPED at +0x1000000..+0x133a000 past the base) occupying the raise-probe zone above the
+   * main mapping - a raise into them refuses MDBX_UNABLE_EXTEND_MAPSIZE when the move is not
+   * permitted (or is vetoed), and relocates the mapping otherwise. Minted here, before
+   * the main osal_mmap(), the leftovers are expected to end up below the later main mapping (the
+   * same bottom-up order the pre-held slot relies on) instead of in its growth room. */
+  if (alias_option_applies)
+    env->meta_rw.secret = meta_rw_secret_mint(env);
+
+  /* The pre-held slot for the alias (see meta_rw_alias_setup()): reserved BEFORE the main mmap,
+   * expecting a free region below the later main mapping - the OSes document no placement for a
+   * base-less reservation, so meta_rw_alias_setup() verifies where the slot landed and rejects
+   * it unless it is below. This reservation is how a below-the-main-mapping VMA is obtained on
+   * Windows, where the hint-based candidates alone fail on the crowded layouts. */
+  void *alias_span_slot = nullptr;
+  if (alias_option_applies && osal_address_hold(0, meta_rw_prehold_bytes(env), &alias_span_slot) != MDBX_SUCCESS)
+    alias_span_slot = nullptr /* the slot is the expected-below fallback, the hints remain */;
+
   err = osal_mmap(env->flags, &env->dxb_mmap, env->geo_in_bytes.now, env->geo_in_bytes.upper,
                   (lck_rc && env->stuck_meta < 0) ? MMAP_OPTION_SETLENGTH : 0, env->pathname.dxb);
-  if (unlikely(err != MDBX_SUCCESS))
+  if (unlikely(err != MDBX_SUCCESS)) {
+    if (alias_span_slot)
+      /* a leaked slot would sit reserved for the process lifetime, but the open must not
+       * fail for that - the release failure is reported and the open error is returned */
+      LOG_IFERR(osal_address_release(alias_span_slot, meta_rw_prehold_bytes(env)));
     return LOG_IFERR(err);
+  }
+
+  /* The read-write alias of the meta pages: created right after the main mmap and before the
+   * internal dxb_sync_locked() calls below, so every meta commit of the setup and of the later
+   * transactions can go through it (the recovery meta_override() writes keep the master's
+   * one-shot shape under the lock-file exclusivity, see its comment in src/meta.c). The in-core
+   * mode creates it as well (its datafile is mapped as usual), the read-only and WRITEMAP ones
+   * do not (their commits need no meta write through an alias). See meta_rw_alias_setup() above
+   * for why the mapped writes bypass the byte-range locks, and the meta-rw-alias lemma of
+   * docs/engineering/libmdbx-invariants.md. */
+  if (alias_option_applies) {
+    err = meta_rw_alias_setup(env, alias_span_slot);
+    if (unlikely(err != MDBX_SUCCESS))
+      return LOG_IFERR(err);
+  }
 
 #if defined(MADV_DONTDUMP)
   err =
@@ -27100,6 +29349,541 @@ static pgno_t dxb_shrink_bottom(const MDBX_env *env, const meta_t *const pending
   return (bottom < filesize_pgno) ? bottom : 0;
 }
 
+/* ------------------------------------------------------- the read-write meta alias */
+/* The read-write ALIAS view of the datafile's meta-pages region, through which the commit
+ * without MDBX_WRITEMAP writes the metas with direct ordered stores (issue
+ * https://github.com/Mithril-mine/libmdbx/issues/380). See the meta-rw-alias lemma of
+ * docs/engineering/libmdbx-invariants.md; the decoders and the alias-shaped L6 stores live
+ * in src/meta.h. The alias is an independent VMA/view of the same file: the POSIX mremap MAYMOVE
+ * and the Windows unmap+re-map move (or re-create) the main mapping's view, never the alias, so
+ * the stored reference must be absolute (the XOR-scrambled base address) and not an offset. */
+
+/* The coherence check the owner approved: the views of one file mapping object backed by the same
+ * file are coherent (MS Learn, CreateFileMapping), and this memcmp proves it at the open and after
+ * every Windows reattach - a mismatch fails the open/resize. */
+__cold int meta_rw_alias_coherence(const MDBX_env *env, const void *alias_base) {
+  /* The two views are the same physical pages, so a mismatch is one of two things: a foreign
+   * commit landed between the loads of the two addresses - a transient mixture of the old and
+   * new images (the troika double-read pattern) - or the freshly re-created section of a Windows
+   * reattach, whose view is briefly not yet the same pages as the main mapping's while the remap
+   * settles. The retries give such transient states time to converge, hence the fixed budget of
+   * 17 takes with osal_yield() between them - a scheduler-handoff allowance, not a count tied to
+   * a single event, for both transient cases above reach here (the open and the reattach). A
+   * STABLE mismatch is a genuinely different page under one of the two addresses - our own
+   * placement bug or the OS coherence break the owner-approved check exists to catch. */
+  for (unsigned attempt = 0;; ++attempt) {
+    if (likely(memcmp(alias_base, env->dxb_mmap.base, pgno2bytes(env, NUM_METAS)) == 0))
+      return MDBX_SUCCESS;
+    if (attempt > 16) {
+      ERROR("%s", "the alias view's meta-pages mismatch the main mapping stably");
+      return MDBX_CORRUPTED;
+    }
+    osal_yield();
+  }
+}
+
+/* The alias view's ACTUAL mapped length for the requested span: clamped to the file/section
+ * sizes - a view may not exceed a section on Windows (the tiny zero-geometry databases'
+ * sections are smaller than the granularity-rounded span), and only the meta region inside is
+ * ever accessed, which is always within the file and the mapping (the geometry lower bound is
+ * NUM_METAS pages). Decided at the open, stored in the environment, and RE-CLAMPED by every
+ * re-place (the Windows reattach, the relocation after a base move) through this one helper
+ * against the CURRENT sizes: a shrink may have moved both below the open-time value, and the
+ * section may sit below the file itself - osal_mresize() re-creates the section at the
+ * requested size while osal_fsetsize() may fail to truncate a file that another process still
+ * maps, leaving the file larger than the section, so clamping by the filesize alone would
+ * leave a view longer than its section and fail the (re)place. The stored length must never
+ * exceed the section a view is mapped from. */
+__cold size_t meta_rw_view_bytes(const MDBX_env *env, const uint64_t requested) {
+  uint64_t view = requested;
+  if (view > env->dxb_mmap.filesize)
+    view = env->dxb_mmap.filesize;
+  if (view > (uint64_t)env->dxb_mmap.current)
+    view = env->dxb_mmap.current;
+  return (size_t)view;
+}
+
+/* The bytes of the pre-held slot: the guarded span under the option, the view's span otherwise
+ * - exactly, never larger, for the slot must not leave a below-itself gap wide enough for the
+ * main view's own reservation to fit in (that would put the main mapping below the slot and
+ * void the below-base guarantee). Reserved before the main mmap, see meta_rw_alias_setup(). */
+__cold static size_t meta_rw_prehold_bytes(const MDBX_env *env) {
+  return (MDBX_META_RW_GUARD != 0) ? 2 * META_RW_ALIAS_GUARD_BYTES + meta_rw_alias_bytes(env)
+                                   : meta_rw_alias_bytes(env);
+}
+
+/* The candidate for the alias span placed below the main mapping's base: the whole span (the
+ * guards included, when the option places them) descends from base by (attempt+1) spans, aligned
+ * down to the allocation granularity. Zero when the host address space has no room below. */
+__cold static uintptr_t meta_rw_below_hint(const uint64_t base64, const uint64_t span, const unsigned attempt) {
+  const uint64_t room = span * (attempt + 1);
+  if (base64 <= room || span == 0)
+    return 0;
+  const uint64_t want = base64 - room;
+  return (uintptr_t)(want & ~(uint64_t)(globals.sys_allocation_granularity - 1));
+}
+
+/* Places the alias at the given hint: the guarded span under the option, the plain view
+ * otherwise (the option is a compile-time constant, the branch folds). */
+__cold static int meta_rw_place(const MDBX_env *env, const size_t view, const uintptr_t hint, const bool guarded,
+                                void **result_base) {
+  if (guarded)
+    return osal_alias_guard_map(&env->dxb_mmap, view, hint, result_base);
+  return osal_alias_map(&env->dxb_mmap, view, (void *)hint, result_base);
+}
+
+/* Places the alias span below the given base: the four descending candidates with the below-check
+ * (a hint the system ignored comes out at or above the base - the place that must stay free for
+ * the geometry changes - and is rejected and unmapped), then, unless declined, the system choice
+ * as the last resort. Returns MDBX_SUCCESS with *placed set and *result_base carrying the view's
+ * address, otherwise the last placement error (MDBX_SUCCESS when no candidate was attempted, e.g.
+ * no room below the base). A candidate's win sets env->meta_rw.guarded and env->meta_rw.length;
+ * the system choice maps the plain view and leaves both as the caller keeps them. The callers'
+ * specifics stay around this helper: the setup declines the last resort here and interposes its
+ * pre-held-slot fallback before its own system-choice arm; the relocate accepts it and appends
+ * its post-steps. */
+__cold static int meta_rw_place_below(MDBX_env *env, const uint64_t base64, const size_t view, const bool guarded,
+                                      const bool with_system_choice, bool *placed, void **result_base) {
+  /* the candidates' step: the whole REQUESTED span (never the clamped length, whose
+   * sub-granularity value would collapse the four hints onto fewer distinct addresses) */
+  const uint64_t span = guarded ? 2 * (uint64_t)META_RW_ALIAS_GUARD_BYTES + (uint64_t)meta_rw_alias_bytes(env)
+                                : (uint64_t)meta_rw_alias_bytes(env);
+  int rc = MDBX_SUCCESS;
+  /* four descending candidates, stepped by the whole requested span (never less than the OS
+   * allocation granularity, so a small file's steps cannot collapse onto one address) */
+  for (unsigned attempt = 0; attempt < 4 && !*placed; ++attempt) {
+    const uintptr_t hint = meta_rw_below_hint(base64, span, attempt);
+    if (hint == 0)
+      break;
+    rc = meta_rw_place(env, view, hint, guarded, result_base);
+    if (unlikely(rc != MDBX_SUCCESS)) {
+      VERBOSE("the alias candidate %u failed, errcode %d", attempt, rc);
+      continue;
+    }
+    if (likely((uintptr_t)*result_base < base64)) {
+      *placed = true;
+      env->meta_rw.guarded = guarded;
+      env->meta_rw.length = view;
+      VERBOSE("the alias placed below the base at the candidate %u", attempt);
+    } else {
+      /* the system ignored the hint - the view came out at or above the base */
+      VERBOSE("the alias candidate %u came out at or above the base, rejecting", attempt);
+      LOG_IFERR(osal_alias_unmap(*result_base, view, 0, guarded));
+    }
+  }
+  if (unlikely(!*placed && with_system_choice)) {
+    /* the last resort: let the system choose (the POSIX mremap(MAYMOVE) tolerates a neighbor
+     * above the mapping by relocating the main one; a system-chosen alias caps a further raise,
+     * what the next relocation heals) */
+    VERBOSE("%s", "placing the alias view at the system-chosen address");
+    rc = osal_alias_map(&env->dxb_mmap, view, nullptr, result_base);
+    *placed = (rc == MDBX_SUCCESS);
+  }
+  return rc;
+}
+
+/* Mints the secret of the XOR-scrambling from osal_guid(): a fresh random value per environment,
+ * never logged, never printed. Called by dxb_setup() BEFORE the main mmap - the osal_guid() call
+ * takes the entropy through OS calls that leave mapped regions behind (the CoCreateGuid/the
+ * CryptoAPI sections on Windows), and any mapping created above the main view sits in the growth
+ * room where the geometry-raise probe reserves. */
+__cold static uintptr_t meta_rw_secret_mint(const MDBX_env *env) {
+  const bin128_t guid = osal_guid(env);
+  const uintptr_t secret = (uintptr_t)guid.x ^ (uintptr_t)guid.y ^ (uintptr_t)(ptrdiff_t)env;
+  /* a zero secret would make the XOR-scramble transparent (meta_rw_alias_ref_set() repairs a
+   * zero SCRAMBLED value only, so the stored reference would be the alias base in clear) */
+  return secret ? secret : 1;
+}
+
+/* Creates the alias right after the main mmap of dxb_setup() and before the internal
+ * dxb_sync_locked() calls of the setup. Only a writable non-WRITEMAP environment
+ * creates it, and only under the MDBX_META_RW_ALIAS build option (the dxb_setup()'s gates, with
+ * the option off this is never called and no alias exists); the in-core mode creates it as well,
+ * for its datafile is mapped as usual. The stores through the
+ * alias bypass the byte-range locks: "Locking a region of a file does not prevent reading or
+ * writing from a mapped file view" and "If the locking process opens the file a second time, it
+ * cannot access the specified region through this second handle until it unlocks the region"
+ * (MS Learn, LockFileEx) - the mapped alias is exactly such a second access, which is why the
+ * persistent meta-region locks of the Windows exclusive-fastpath (lck-windows.c) cannot stop it.
+ *
+ * The preheld_span is the address slot that dxb_setup() reserved BEFORE the main mmap, to
+ * obtain a below-the-main-mapping VMA there: the region adjacent below an existing mapping is
+ * typically occupied by the earlier allocations (the lock file's view, the previous
+ * environment's mappings), so the hint-based candidates alone fail on the crowded layouts and
+ * a system-chosen view lands above the main mapping - into the very zone the geometry-raise
+ * probe reserves (the MDBX_UNABLE_EXTEND_MAPSIZE of the gh0315/gh0334 class). No placement is
+ * documented for a base-less reservation (MS Learn documents none for the NULL-base
+ * NtAllocateVirtualMemory), so the below-the-main-mapping landing is the design assumption the
+ * slot leg verifies: where the placement comes out at or above the main mapping's base, it is
+ * rejected and the system choice follows. On POSIX the below-base hint candidates are the
+ * working leg and usually win; the slot is not a second chance there - on Linux the top-down
+ * allocator places the base-less reservation above the main mapping's base (the later main
+ * mmap descends below it), so the slot leg is rejected by its landed-below re-check and the
+ * system choice follows. The slot earns its keep on Windows, whose bottom-up allocator lands a
+ * base-less reservation below the later mappings - exactly the crowded-layout rescue above. */
+__cold static int meta_rw_alias_setup(MDBX_env *env, void *preheld_span) {
+  eASSERT0(env, env->meta_rw.scrambled == 0);
+  eASSERT0(env, (env->flags & (MDBX_RDONLY | MDBX_WRITEMAP)) == 0 && env->dxb_mmap.base != nullptr);
+  /* The alias view is placed BELOW the main mapping's base, on every platform: every geometry
+   * change (lower/now/upper, any limit raise) extends the datafile's address usage upward only.
+   * The POSIX growth is the mremap in place (needs free space above), the adjacent-extension
+   * attempt at base+limit, or the same-base un-map/remap; the Windows one probes free space
+   * directly above the main view's reservation (the osal_mresize() NtAllocateVirtualMemory
+   * check, whose conflict refuses MDBX_UNABLE_EXTEND_MAPSIZE only without the move permission
+   * or under the NOSTICKYTHREADS/live-reader veto, and proceeds to the relocating un-map/remap
+   * otherwise) or extends the section within the already-reserved view - NtExtendSection
+   * extends the section, never the address space. An alias placed above the mapping would cap
+   * the raise, so it goes below the base: four descending candidates are tried, and the pre-held
+   * slot (reserved before the main mmap, see above) is the second chance, rejected unless it
+   * lands below; the system choice is the last resort. */
+  const uint64_t base64 = (uint64_t)(uintptr_t)env->dxb_mmap.base;
+  /* the actual mapped length: the NUM_METAS-pages span clamped to the file/section size (a view
+   * may not exceed a section on Windows), decided here once and reused for every unmap; the
+   * pre-held slot path overwrites it with the slot's own placed length, which the clamp has
+   * bounded to this one */
+  size_t view = meta_rw_view_bytes(env, meta_rw_alias_bytes(env));
+  /* the guarded placement is the option's shape: the guarded span for the candidates and the
+   * slot, the plain view otherwise (a compile-time constant - the branches fold) */
+  const bool guarded_wanted = MDBX_META_RW_GUARD != 0;
+  void *base = nullptr;
+  env->meta_rw.guarded = false;
+  bool placed = false;
+  /* the four descending candidates below the main mapping, via the shared placement; the helper's
+   * system-choice last resort is declined here, for the pre-held slot (below) is the second
+   * chance and the last resort follows it */
+  int rc = meta_rw_place_below(env, base64, view, guarded_wanted, false, &placed, &base);
+  /* the pre-held slot: reserved before the main mmap, expected to land below the main mapping
+   * (the OSes document no placement for a base-less reservation) - verified below, and
+   * rejected when it comes out at or above the main mapping's base, for an alias there would
+   * cap the geometry raise exactly like a system-chosen one. POSIX maps into the held
+   * reservation with MAP_FIXED (no release-remap, no race - the own-reservation pattern);
+   * Windows releases the MEM_RESERVE span first (a section view cannot map inside a
+   * reservation). The callee releases the whole slot on its failures and zeroes its
+   * out-parameters, so the slot is either consumed or gone after this call. */
+  if (unlikely(placed && preheld_span)) {
+    /* a candidate won: the pre-held slot stays unused, and an unconsumed slot would sit
+     * reserved for the process lifetime - on Linux right above the main mapping */
+    LOG_IFERR(osal_address_release(preheld_span, meta_rw_prehold_bytes(env)));
+  }
+  if (unlikely(!placed) && preheld_span) {
+    /* the pre-held slot, see the comment above: reserved before the main mmap, mapped into on
+     * POSIX (MAP_FIXED, the own-reservation pattern), release-then-place on Windows. The callee
+     * releases the whole slot on its failures and zeroes its out-parameters, so the slot is
+     * either consumed or gone after this call. */
+    size_t placed_view = 0;
+    rc = osal_alias_place_preheld(&env->dxb_mmap, view, meta_rw_prehold_bytes(env), preheld_span, guarded_wanted, &base,
+                                  &placed_view);
+    if (likely(rc == MDBX_SUCCESS)) {
+      if (likely((uintptr_t)base < base64)) {
+        VERBOSE("%s", "the alias placed into the pre-held slot, below the main mapping");
+        placed = true;
+        env->meta_rw.guarded = guarded_wanted;
+        env->meta_rw.length = placed_view;
+        env->meta_rw.slot_span = meta_rw_prehold_bytes(env);
+        /* the placed length is the unmap's view truth from here on (the POSIX guarded slot maps
+         * the caller's clamp; any slot tail beyond it stays a bare reservation) */
+        view = placed_view;
+      } else {
+        /* the design assumption failed: the slot did not land below the main mapping, the
+         * place that must stay free for the geometry changes - the placement is rejected and
+         * the slot is released whole (the POSIX unmap frees the bare reservation beyond the
+         * view, the Windows one frees the flanks and the view), the system choice follows */
+        VERBOSE("%s", "the pre-held slot came out at or above the main mapping, rejecting");
+        LOG_IFERR(osal_alias_unmap(base, placed_view, meta_rw_prehold_bytes(env), guarded_wanted));
+      }
+    } else {
+      VERBOSE("the pre-held slot placement failed, errcode %d", rc);
+    }
+  }
+  if (unlikely(!placed)) {
+    /* the last resort: let the system choose (the POSIX mremap(MAYMOVE) tolerates a neighbor
+     * above the mapping by relocating the main one) */
+    VERBOSE("%s", "placing the alias view at the system-chosen address");
+    rc = osal_alias_map(&env->dxb_mmap, view, nullptr, &base);
+    placed = (rc == MDBX_SUCCESS);
+  }
+  if (unlikely(!placed)) {
+    env->meta_rw.length = 0;
+    env->meta_rw.guarded = false;
+    return LOG_IFERR(rc);
+  }
+  rc = meta_rw_alias_coherence(env, base);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    LOG_IFERR(osal_alias_unmap(base, view, env->meta_rw.slot_span, env->meta_rw.guarded));
+    env->meta_rw.length = 0;
+    env->meta_rw.slot_span = 0;
+    return LOG_IFERR(rc);
+  }
+  env->meta_rw.length = view;
+  /* the secret was minted by dxb_setup() before the main mmap (see meta_rw_secret_mint()) */
+  meta_rw_alias_ref_set(env, base);
+  return MDBX_SUCCESS;
+}
+
+/* Re-places the alias relative to the NEW base after a resize has moved that base away (the POSIX
+ * mremap(MAYMOVE) or the un-map/remap leg). Without this the alias stays at its old address, which
+ * on a top-down move lands above the moved base - the place that must stay free for the geometry
+ * changes: the next raise then refuses MDBX_UNABLE_EXTEND_MAPSIZE because of the process's OWN
+ * alias, including the acceptance of a foreign raise at the start of a transaction (src/txn.c),
+ * against the contract stated in mdbx.h. A base that moved UP leaves the alias already below it:
+ * the span-end check below returns at once, nothing is unmapped and no no-alias window opens.
+ * The length and the span principle are the setup's ones, so are the four descending candidates
+ * below the new base (meta_rw_place_below()); the system choice is the last resort, whose capping
+ * of a further raise is healed by the next relocation. On Windows this is a no-op by design:
+ * across the remap window the alias is detached (the scrambled reference is zero) and reattached
+ * at its old address for the frozen-writer protocol (see dxb-resize.c), so the relocation is not
+ * applied there. Called with no live write transaction of this process (a base move is vetoed
+ * otherwise, see dxb_resize()), so no thread can hold the alias address in a register.
+ * A failure after the old view was unmapped leaves the environment without the alias - the
+ * caller falls back to the pwrite transport (an ERROR is logged, the scrambled reference is
+ * already zeroed); a failed unmap of the old view keeps the alias alive and serving, only the
+ * raises stay capped until the next relocation attempt. */
+__cold int meta_rw_alias_relocate_after_move(MDBX_env *env) {
+  if (unlikely(!meta_rw_alias_present(env)))
+    return MDBX_SUCCESS;
+  void *const old_base = (void *)meta_rw_scramble(env, env->meta_rw.scrambled);
+  const bool guarded = env->meta_rw.guarded;
+  /* The span the relocation would free - the unmap below's own arithmetic: a base moved UP (e.g.
+   * by a bottom-up allocator) leaves this span ending at or below the new base, where the alias
+   * caps no raise and no re-place is needed. */
+  const uintptr_t span_begin = (uintptr_t)ptr_disp(old_base, guarded ? -(ptrdiff_t)META_RW_ALIAS_GUARD_BYTES : 0);
+  const size_t span_bytes =
+      env->meta_rw.slot_span ? env->meta_rw.slot_span : osal_alias_span_bytes(env->meta_rw.length, guarded);
+  if (span_begin + span_bytes <= (uintptr_t)env->dxb_mmap.base)
+    return MDBX_SUCCESS;
+  int rc = osal_alias_unmap(old_base, env->meta_rw.length, env->meta_rw.slot_span, guarded);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    /* the alias is likely still alive at its old, now-raised-over address: keep the scrambled
+     * reference and the slot bookkeeping, everything keeps working until the next attempt */
+    WARNING("unable unmap the alias for the relocation, errcode %d - raises stay capped", rc);
+    return MDBX_SUCCESS;
+  }
+  env->meta_rw.slot_span = 0;
+  env->meta_rw.scrambled = 0;
+  env->meta_rw.guarded = false;
+  /* the re-clamp of every re-place, the open-time decision refreshed against the CURRENT
+   * file/section sizes (the stored length may exceed a shrunk file or a re-created smaller
+   * section, see meta_rw_view_bytes()); the unmap above kept the old length, for that is what
+   * the old view was mapped with */
+  const size_t view = meta_rw_view_bytes(env, env->meta_rw.length);
+  env->meta_rw.length = view;
+  const uint64_t base64 = (uint64_t)(uintptr_t)env->dxb_mmap.base;
+  void *base = nullptr;
+  bool placed = false;
+  rc = meta_rw_place_below(env, base64, view, guarded, true, &placed, &base);
+  if (unlikely(!placed)) {
+    env->meta_rw.length = 0;
+    return LOG_IFERR(rc);
+  }
+  rc = meta_rw_alias_coherence(env, base);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    LOG_IFERR(osal_alias_unmap(base, view, 0, env->meta_rw.guarded));
+    env->meta_rw.guarded = false;
+    env->meta_rw.length = 0;
+    return LOG_IFERR(rc);
+  }
+  meta_rw_alias_ref_set(env, base);
+  return MDBX_SUCCESS;
+}
+
+__cold void meta_rw_alias_destroy(MDBX_env *env) {
+  if (likely(!meta_rw_alias_present(env)))
+    return;
+  void *const base = (void *)meta_rw_scramble(env, env->meta_rw.scrambled);
+  const bool guarded = env->meta_rw.guarded;
+  env->meta_rw.scrambled = 0;
+  env->meta_rw.secret = 0;
+  env->meta_rw.guarded = false;
+  /* the lengths are read before they are zeroed: the POSIX leg frees the whole slot span, the
+   * Windows one the view with its flanks - a failed unmap is reported, nothing else can be
+   * done at the teardown */
+  LOG_IFERR(osal_alias_unmap(base, env->meta_rw.length, env->meta_rw.slot_span, guarded));
+  env->meta_rw.length = 0;
+  env->meta_rw.slot_span = 0;
+}
+
+/* The commit protocol without MDBX_WRITEMAP (the L6 stores of meta_update_begin/-end, through the
+ * alias): the readers consume the main mapping, whose views of the same file are coherent with the
+ * alias, so the ordered stores make every intermediate state unselectable - the identity is erased
+ * first (a reader sees a zero or half-zeroed txnid pair), the complete image follows, and the
+ * release-store of txnid_b commits it atomically for them. This replaces the draft-then-commit
+ * pwrite() pair, whose page-cache copies were NOT ordered (the kernel copies with fast-string
+ * operations whose stores may become visible out of address order, TSO included; issues
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/710 and
+ * https://github.com/Mithril-mine/libmdbx/issues/380); the alias transport requires the
+ * MDBX_META_RW_ALIAS build option, the pwrite pair of dxb_pwrite_meta_draft_then_commit() below
+ * serves the option-off builds. The single idempotent pwrite of the same
+ * complete meta through env->fd4meta carries only the durability (write parity with the master
+ * branch) - it rewrites the bytes the alias has already stored. Called only for the troika's tail;
+ * the head's sign-only re-commit is handled by the caller. Single writer under the writer lock,
+ * no CAS. The stores cannot fail: the errors come only from the durability pwrite below (and the
+ * meta-sync after it) - see the failure-model note at the L6 stores of src/meta.h. */
+static int dxb_alias_meta_commit(MDBX_env *env, meta_t *const alias, const meta_t *const target,
+                                 const meta_t *const pending) {
+  meta_alias_update_begin(env, alias, pending->unsafe_txnid);
+  /* the immutable header fields, which the L6 stores don't carry: copied in the begin phase,
+   * while the meta is unselectable, so the view holds the complete image and the idempotent
+   * pwrite below carries no correction, only the write parity (meta_alias_header_stores()) */
+  meta_alias_header_stores(alias, pending);
+  alias->geometry = pending->geometry;
+  alias->trees.gc = pending->trees.gc;
+  alias->trees.main = pending->trees.main;
+  eASSERT0(env, alias->trees.gc.flags == MDBX_INTEGERKEY);
+  eASSERT0(env, check_table_flags(alias->trees.main.flags));
+  alias->canary = pending->canary;
+  memcpy(alias->pages_retired, pending->pages_retired, 8);
+  memcpy(alias->sign, pending->sign, 8);
+  meta_alias_update_end(env, alias, unaligned_peek_u64(4, pending->txnid_b));
+  osal_fence_producer();
+  return osal_pwrite(env->fd4meta, pending, sizeof(meta_t), ptr_dist(target, env->dxb_mmap.base));
+}
+
+/* Rewrites a meta on the failure path of dxb_sync_locked() by the same stores with the saved old
+ * image. Unlike the commit path above, the undo may start from the target holding the PENDING
+ * identity - the greatest valid txnid, one a reader can select - for the commit may have failed
+ * after the identity landed, or the meta-sync after the whole write succeeded. So the undo erases
+ * the identity FIRST by the release-store zeroing txnid_b: the meta then reads invalid whatever
+ * the rest of the copy holds, the complete old image follows under this invalidity, and the
+ * release-store of the old txnid_b restores the troika's oldest pair, unselectable again, onto the
+ * already-complete old image. The single idempotent pwrite through env->fd4meta carries the
+ * durability and the disk's parity, as above. */
+__cold static int dxb_alias_meta_undo(MDBX_env *env, meta_t *const alias, const meta_t *const target,
+                                      const meta_t *const src) {
+  meta_rw_alias_assert(env, alias);
+  /* the same L6 shape as the commit, with the saved old image: the identity is erased (both
+   * halves - the pending one included, so no begin-shape ordering assert applies), the complete
+   * old image follows under the invalidity, and the release-store of the old txnid_b restores
+   * the troika's oldest pair, unselectable again, onto the already-complete old image */
+  meta_update_erase_stores(alias);
+  osal_fence_producer();
+  alias->geometry = src->geometry;
+  alias->trees.gc = src->trees.gc;
+  alias->trees.main = src->trees.main;
+  alias->canary = src->canary;
+  memcpy(alias->pages_retired, src->pages_retired, 8);
+  memcpy(alias->sign, src->sign, 8);
+  /* the saved image whole: its immutable header and bootid, not the current process's stamps
+   * (meta_alias_header_stores(), and the commit-stores split of meta_update_end_stores()) */
+  meta_alias_header_stores(alias, src);
+  unaligned_poke_u64(4, alias->txnid_a, unaligned_peek_u64(4, src->txnid_a));
+  jitter4testing(true);
+  memcpy(&alias->bootid, &src->bootid, 16);
+  meta_update_commit_stores(alias, unaligned_peek_u64(4, src->txnid_b));
+  osal_fence_producer();
+  return osal_pwrite(env->fd4meta, src, sizeof(meta_t), ptr_dist(target, env->dxb_mmap.base));
+}
+
+/* The two undo shapes of the alias commit's failure paths, called from both failure sites of
+ * dxb_sync_locked() (the commit's write failure and the fsync failure after it) so that the
+ * shapes stay beside their kin instead of a backward jump into another branch's block. Both are
+ * best-effort: their own failures are logged and the commit's original rc keeps propagating. */
+__cold static void dxb_alias_undo_head(MDBX_env *env, meta_t *const alias, const meta_t *const target,
+                                       const meta_t *const undo_meta) {
+  /* The head target's undo: the only way here is a failed fsync after a successful sign-only
+   * write, so the head holds the complete steady image - the newest, selectable meta. Erasing
+   * its identity, as the tail's undo does, would transiently invalidate the newest meta and make
+   * a reader miss the data this thread has just committed (the effect measured and reported on
+   * the issue's thread). The old and new images differ by the sign alone and both signs of a
+   * complete image are legitimate, so the head's undo is a single write of the old weak sign -
+   * no identity erasure, no invalidation window. */
+  memcpy(alias->sign, undo_meta->sign, 8);
+  osal_fence_producer();
+  LOG_IFERR(
+      osal_pwrite(env->fd4meta, undo_meta->sign, sizeof(undo_meta->sign), ptr_dist(target->sign, env->dxb_mmap.base)));
+}
+__cold static void dxb_alias_undo_tail(MDBX_env *env, meta_t *const alias, const meta_t *const target,
+                                       const meta_t *const undo_meta) {
+  /* On a failure, the pagecache still contains the new data: write some old data back, to
+   * prevent it from being used - the undo stores through the alias plus the idempotent write,
+   * whose pre-zeroing of txnid_b handles the case of the pending identity already landed. */
+  LOG_IFERR(dxb_alias_meta_undo(env, alias, target, undo_meta));
+}
+
+/* ----------------------------------------------------------------------------- */
+/* The master's two-write pwrite() commit protocol: the transport of the meta commit without
+ * MDBX_WRITEMAP when no alias exists, i.e. in every build with the MDBX_META_RW_ALIAS option
+ * off (the default, master parity). Restored from the history (the pre-alias state of this
+ * file), for the alias replaced it entirely when it became the only transport. */
+
+/* Writes a meta to the disk in two steps: the draft with the identity erased, then the complete
+ * image with the actual identity. The readers see the meta-page through the mapping while pwrite()
+ * copies it, and the copy is NOT
+ * ordered: the kernel copies with fast-string operations (rep movsb on the CPUs with ERMS), whose
+ * stores may become visible out of address order on any architecture, TSO included (Intel SDM Vol. 3A,
+ * "Fast-String Operation and Out-of-Order Stores"; issues https://github.com/Mithril-mine/libmdbx-devel/issues/710
+ * and https://github.com/Mithril-mine/libmdbx/issues/380). A reader consumes a meta only through the
+ * troika selection, which takes the greatest valid txnid, and the page being updated here is the
+ * troika's tail - the oldest one - so while its txnid pair reads the previous values, no reader can
+ * select it, whatever mixture of the old and new fields is visible mid-copy. Therefore the draft write
+ * erases the identity (both txnid_a and txnid_b zeroed, the weak sign) and puts all the other fields,
+ * so no transition state is selectable; the commit write then puts the identity (the actual txnid pair
+ * and the sign) onto the already-complete image, whose other fields it rewrites with the same values
+ * the draft has put - any state visible during it is the complete new meta. The draft goes through
+ * the lazy descriptor, for it is scratch not to be pushed through the write-through handle; except
+ * the Windows exclusive-fastpath, where the persistent per-handle byte-range lock of the meta region
+ * is held through fd4meta and a locked region may be written only through the lock owner
+ * (lck-windows.c). The identity write always goes through fd4meta, which is the write-through
+ * dsync descriptor when the durability requires the meta to persist immediately. Called only for
+ * the troika's tail; the head's sign-only re-commit is handled by the caller. The two copies are
+ * ordered for the readers by the syscall boundary itself - the first write's bytes are complete in
+ * the page cache before the second write issues its stores - so the fence between them is
+ * belt-and-suspenders for the thread-local aspect of the two buffered writes. */
+static int dxb_pwrite_meta_draft_then_commit(MDBX_env *env, const meta_t *const target, const meta_t *const src) {
+  meta_t draft = *src;
+  memset(draft.txnid_a, 0, sizeof(draft.txnid_a));
+  memset(draft.txnid_b, 0, sizeof(draft.txnid_b));
+  unaligned_poke_u64(4, draft.sign, DATASIGN_WEAK);
+  int rc = osal_pwrite(env_exclusive_fastpath(env) ? env->fd4meta : env->lazy_fd, &draft, sizeof(draft),
+                       ptr_dist(target, env->dxb_mmap.base));
+  if (likely(rc == MDBX_SUCCESS)) {
+    /* The fence orders the draft's stores before the commit write: between the two writes every
+     * observable state has either the zeroed txnid pair (the meta reads an invalid/zero txnid) or the
+     * original oldest one (unselectable), so no reader can take an inconsistent meta. */
+    osal_fence_producer();
+    rc = osal_pwrite(env->fd4meta, src, sizeof(meta_t), ptr_dist(target, env->dxb_mmap.base));
+  }
+  return rc;
+}
+
+/* Rewrites a meta to the disk on the failure path of dxb_sync_locked(). Unlike the commit path above,
+ * the undo may start from the target holding the PENDING identity - the greatest valid txnid, one a
+ * reader can select - for the commit write may have failed after the identity landed, or the meta-sync
+ * may fail after the whole write succeeded. So the undo erases the identity FIRST by zeroing txnid_b
+ * alone: the meta then reads invalid (a half-zeroed pair, or the zero txnid below MIN_TXNID) whatever
+ * the rest of the copy holds, the draft with the old fields follows under this invalidity, and the
+ * final write restores the original identity - the troika's oldest pair, unselectable again - onto the
+ * already-complete old image. The handles are those of the commit path: the lazy descriptor except
+ * the Windows exclusive-fastpath, as above. */
+static int dxb_pwrite_meta_undo(MDBX_env *env, const meta_t *const target, const meta_t *const src) {
+  const uint64_t zero_txnid = 0;
+  int rc = osal_pwrite(env_exclusive_fastpath(env) ? env->fd4meta : env->lazy_fd, &zero_txnid, sizeof(zero_txnid),
+                       ptr_dist(target->txnid_b, env->dxb_mmap.base));
+  if (likely(rc == MDBX_SUCCESS)) {
+    osal_fence_producer();
+    rc = dxb_pwrite_meta_draft_then_commit(env, target, src);
+  }
+  return rc;
+}
+
+/* The two undo shapes of the pwrite commit's failure paths, the pwrite counterparts of
+ * dxb_alias_undo_head()/dxb_alias_undo_tail() above with the same head/tail semantics: called
+ * from both failure sites of dxb_sync_locked() (the commit's write failure and the fsync failure
+ * after it) so that the shapes stay beside their kin. Both are best-effort: their own failures
+ * are logged and the commit's original rc keeps propagating. */
+__cold static void dxb_pwrite_meta_undo_head(MDBX_env *env, const meta_t *const target, const meta_t *const undo_meta) {
+  /* The head target's undo: the rationale is stated at dxb_alias_undo_head() above and applies
+   * here verbatim (the same head/tail undo semantics, the same single sign write) - this pwrite
+   * shape only lacks the alias store, for it has no alias view to store through. */
+  LOG_IFERR(
+      osal_pwrite(env->fd4meta, undo_meta->sign, sizeof(undo_meta->sign), ptr_dist(target->sign, env->dxb_mmap.base)));
+}
+__cold static void dxb_pwrite_meta_undo_tail(MDBX_env *env, const meta_t *const target, const meta_t *const undo_meta) {
+  /* On a failure, the pagecache still contains the new data: write some old data back, to
+   * prevent it from being used - the undo's pre-zeroing of txnid_b handles the case of the
+   * pending identity already landed. */
+  LOG_IFERR(dxb_pwrite_meta_undo(env, target, undo_meta));
+}
+
 int dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending, troika_t *const troika) {
   eASSERT0(env, ((env->flags ^ flags) & MDBX_WRITEMAP) == 0);
   eASSERT0(env, pending->trees.gc.flags == MDBX_INTEGERKEY);
@@ -27155,19 +29939,17 @@ int dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending, troika
      * MDBX_NOMETASYNC/ENV_UNSYNC again nor pays another full durable sync. */
     const bool shrink_maybe = dxb_shrink_maybe(pending, filesize_pgno);
 
-    /* Issue #170: on Windows a shrink-through-un-map is expensive and doomed
-     * while readers exist (in-process ones hold the remap-lock shared, other
-     * processes keep the file mapped). Skip such an attempt entirely when it
-     * is not allowed right now — the throttle/exclusivity check is cheap and
-     * platform-specific: on POSIX it is a no-op that always allows. Deferring
-     * here leaves the meta untouched, and since the shrink predicate above
-     * reads the real file size, a later commit re-attempts it naturally. */
+    /* Issue https://github.com/Mithril-mine/libmdbx-devel/issues/170: on Windows a shrink-through-un-map is expensive
+     * and doomed while readers exist (in-process ones hold the remap-lock shared, other processes keep the file
+     * mapped). Skip such an attempt entirely when it is not allowed right now — the throttle/exclusivity check is cheap
+     * and platform-specific: on POSIX it is a no-op that always allows. Deferring here leaves the meta untouched, and
+     * since the shrink predicate above reads the real file size, a later commit re-attempts it naturally. */
     const bool shrink_now = shrink_maybe && dxb_shrink_attempt_allowed(env);
 
     /* Both the shrink (Phase B) and the madvise discard need the largest live
      * snapshot; compute it at most once and share it between the two (issue
-     * #154). In the common case neither is needed and the O(readers) scan is
-     * skipped entirely. */
+     * https://github.com/Mithril-mine/libmdbx-devel/issues/154). In the common case neither is needed and the
+     * O(readers) scan is skipped entirely. */
     pgno_t largest_pgno = 0;
     if (shrink_now || need_discard_scan) {
       largest_pgno =
@@ -27243,6 +30025,7 @@ int dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending, troika
 #endif
           if (unlikely(MDBX_IS_ERROR(err))) {
             const uint32_t mlocks_after = atomic_load32(&env->lck->mlcnt[0], mo_Relaxed);
+            /* @anchor: dxb-sync-locked-madvise-einval-ignore */
             if (err == MDBX_EINVAL) {
               const int severity = (mlocks_after - munlocks_before) ? MDBX_LOG_NOTICE : MDBX_LOG_WARN;
               if (LOG_ENABLED(severity))
@@ -27433,15 +30216,54 @@ int dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending, troika
     const meta_t undo_meta = *target;
     eASSERT0(env, pending->trees.gc.flags == MDBX_INTEGERKEY);
     eASSERT0(env, check_table_flags(pending->trees.main.flags));
+    /* The commit branches on the alias's presence (never on the MDBX_META_RW_ALIAS option
+     * directly): with the alias the metas go by the direct ordered stores through it
+     * (dxb_alias_meta_commit()), without it - by the master's draft-then-commit pwrite() pair
+     * (dxb_pwrite_meta_draft_then_commit()). Both transports share the durability write of the
+     * complete image and the failure handling below, whose undo shapes differ by the target
+     * (head/tail) and by the transport. The decoded alias pointer exists only as this frame's
+     * local: it never outlives the commit, nothing stores it, and it stays valid across a
+     * Windows remap only because the reattach maps the alias view again at the same address. */
+    meta_t *const alias = meta_rw_alias_present(env) ? meta_rw_alias(env, target) : nullptr;
+    /* the option-on build normally has the alias at every commit (dxb_setup() creates it for
+     * every writable non-WRITEMAP environment or fails the open), but the reattach fallback may
+     * have retired it: the absence is a legitimate state then, the pwrite pair is the honest
+     * transport and the ERROR at the fallback names the degradation */
     MPROBE_COLLECT(commit_meta_update_begin, 0);
-    rc = osal_pwrite(env->fd4meta, pending, sizeof(meta_t), ptr_dist(target, env->dxb_mmap.base));
-    if (unlikely(rc != MDBX_SUCCESS)) {
-    undo:
-      DEBUG("%s", "write failed, disk error?");
-      /* On a failure, the pagecache still contains the new data.
-       * Try write some old data back, to prevent it from being used. */
-      osal_pwrite(env->fd4meta, &undo_meta, sizeof(meta_t), ptr_dist(target, env->dxb_mmap.base));
-      goto fail;
+    if (target == head.ptr_c) {
+      /* The sign-only re-commit of the head meta (the weak-to-steady upgrade): `legal4overwrite`
+       * above proved the image differs from the target by the 8-byte sign alone, and both signs of
+       * this complete image are legitimate for the readers, so a single write of the sign suffices -
+       * the in-place store the WRITEMAP branch makes here (meta_sign_as_steady()). Both commit
+       * protocols below are for the troika's tail; this page is the head. With the alias, the
+       * sign is first stored through it, so the mapping's readers see it at once. A failed write
+       * leaves the old weak sign of a complete meta on the disk (the steady sign of the fsynced
+       * data reads as the steady-sync-needed state), there is nothing to undo. */
+      if (alias) {
+        memcpy(alias->sign, pending->sign, 8);
+        osal_fence_producer();
+      }
+      rc = osal_pwrite(env->fd4meta, pending->sign, sizeof(pending->sign), ptr_dist(target->sign, env->dxb_mmap.base));
+      MPROBE_FAULT(meta_commit_sign_fault, rc);
+      if (unlikely(rc != MDBX_SUCCESS))
+        goto fail; /* the old weak sign of this complete meta is still on the disk, nothing to undo */
+    } else {
+      /* the commit by the transport of this build: the alias's stores when the alias exists,
+       * the draft-then-commit pwrite() pair otherwise. The fault site mutates the returned code
+       * after the stores and the durability write - the undo below then starts with the pending
+       * identity already landed, the case its pre-zeroing of txnid_b handles. */
+      rc = alias ? dxb_alias_meta_commit(env, alias, target, pending)
+                 : dxb_pwrite_meta_draft_then_commit(env, target, pending);
+      MPROBE_FAULT(meta_commit_write_fault, rc);
+      if (unlikely(rc != MDBX_SUCCESS)) {
+        /* this is the tail target's commit, so the tail's undo shape alone applies here */
+        DEBUG("%s", "write failed, disk error?");
+        if (alias)
+          dxb_alias_undo_tail(env, alias, target, &undo_meta);
+        else
+          dxb_pwrite_meta_undo_tail(env, target, &undo_meta);
+        goto fail;
+      }
     }
     osal_flush_incoherent_mmap(target, sizeof(meta_t), globals.sys_pagesize);
     MPROBE_COLLECT(commit_meta_update_done, 0);
@@ -27451,11 +30273,27 @@ int dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending, troika
         env->lck->unsynced_pages.weak += 1;
       else {
         MPROBE_COLLECT(commit_meta_sync_begin, 0);
+        /* the fault site mutates the returned code after the flush, so the undo sees the meta
+         * write complete - the same starting state as the write-failure case above */
         rc = dxb_fsync(env, MDBX_SYNC_DATA | MDBX_SYNC_IODQ);
+        MPROBE_FAULT(meta_sync_fsync_fault, rc);
         if (likely(rc == MDBX_SUCCESS))
           MPROBE_COLLECT(commit_meta_sync_done, 0);
-        if (rc != MDBX_SUCCESS)
-          goto undo;
+        if (rc != MDBX_SUCCESS) {
+          DEBUG("%s", "write failed, disk error?");
+          if (target == head.ptr_c) {
+            if (alias)
+              dxb_alias_undo_head(env, alias, target, &undo_meta);
+            else
+              dxb_pwrite_meta_undo_head(env, target, &undo_meta);
+          } else {
+            if (alias)
+              dxb_alias_undo_tail(env, alias, target, &undo_meta);
+            else
+              dxb_pwrite_meta_undo_tail(env, target, &undo_meta);
+          }
+          goto fail;
+        }
       }
     }
   }
@@ -27476,10 +30314,21 @@ int dxb_sync_locked(MDBX_env *env, unsigned flags, meta_t *const pending, troika
                                                                                         : MDBX_NOMETASYNC_LAZY_WRITEMAP;
   env->lck->meta_sync_txnid.weak = pending->txnid_a[__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__].weak - sync_txnid_dist;
 
-  *troika = meta_tap(env);
+  /* The deliberate whole-troika_t store through the pointer argument, followed by the refresh of
+   * the writing-txn chain's troika below (lemma sync-tap-writer-chain of
+   * docs/engineering/module-interfaces.md). A false positive: every caller passes a full-size
+   * troika_t - &env->basal_txn->wr.troika (env_sync(), mdbx_env_set_geometry()), &txn->wr.troika
+   * (txn_basal_commit(), gc_alloc_ex(), defrag_load_gc()) or a local (dxb_setup()); the full
+   * enumeration lives in the lemma. GCC 15, having inlined mdbx_env_close_ex() => env_sync() =>
+   * dxb_sync_locked(), models the destination as its first member `fsm` (1 byte) and reports the
+   * whole-struct store as -Wstringop-overflow. The intermediate local gives the return value a
+   * full-size object that the analysis sizes correctly.
+   * Workaround for https://github.com/Mithril-mine/libmdbx-devel/issues/937 */
+  const troika_t tap = meta_tap(env);
+  *troika = tap;
   for (MDBX_txn *txn = env->basal_txn; txn; txn = txn->nested)
     if (troika != &txn->wr.troika)
-      txn->wr.troika = *troika;
+      txn->wr.troika = tap;
 
   /* LY: shrink datafile if needed */
   if (unlikely(shrink)) {
@@ -27538,16 +30387,22 @@ fail:
   return rc;
 }
 
+/* The remap state of the alias, shared by both platform arms of the helpers below. */
+typedef struct dxb_alias_remap {
+  void *base;    /* the alias address to reattach at */
+  bool held;     /* the freed range is held (reserved) while the view is unmapped */
+  bool unmapped; /* the alias view has been unmapped */
+} dxb_alias_remap_t;
+
 #if IS_WINDOWS
 /* Acquire the exclusive remap-lock for a resize that requires un-mapping the
  * mapping (a shrink, or a grow beyond the current mapping limit, or any other
  * request that permits re-creating the mapping) on Windows.
  *
  * A reader may hold the lock shared for an unbounded time, so we must not wait
- * indefinitely — that is exactly the #154 deadlock. A few bounded attempts
- * with a time-slice yield in between let a reader that is about to finish
- * release the lock, while a long-lived reader still defers the operation
- * promptly. This is a plain static inline so it can later be turned into a
+ * indefinitely — that is exactly the https://github.com/Mithril-mine/libmdbx-devel/issues/154 deadlock. A few bounded
+ * attempts with a time-slice yield in between let a reader that is about to finish release the lock, while a long-lived
+ * reader still defers the operation promptly. This is a plain static inline so it can later be turned into a
  * user-overridable callback.
  *
  * Note: remap_lock is a process-local SRWL (a field of MDBX_env, not of the
@@ -27569,7 +30424,12 @@ fail:
  *    caller without poisoning the env, and the operation may be retried once
  *    the readers are gone (or the environment is reopened).
  * The message is a WARNING, not an ERROR: this is an expected, recoverable
- * condition while a read transaction is open. */
+ * condition while a read transaction is open.
+ *
+ * The meta-alias detach/reattach around the un-map/remap (the helpers below) adds one recoverable
+ * degradation: a failed reattach retires the alias - the caller logs an ERROR and the environment
+ * falls back to the two-write pwrite() transport, which the dispatcher takes on its own (the
+ * detach has zeroed the scrambled reference). */
 static int windows_remap_lock_exclusive(MDBX_env *env, const unsigned mresize_flags) {
   for (int attempt = 0; attempt < 5; ++attempt) {
     if (imports.srwl_TryAcquireExclusive(&env->remap_lock))
@@ -27586,8 +30446,167 @@ static int windows_remap_lock_exclusive(MDBX_env *env, const unsigned mresize_fl
              ? MDBX_EPERM
              : MDBX_UNABLE_EXTEND_MAPSIZE;
 }
+
+/* The read-write meta alias must not keep a view of the section while osal_mresize() unmaps and
+ * re-creates it: a mapped section cannot be truncated, ALL its views must be unmapped first. The
+ * state carries the address across the window: the WriteTxnOwner thread is frozen by the
+ * suspension mechanism (osal_suspend_threads_before_remap()), so a writer may stand between two
+ * protocol stores with the decoded alias address in a register - the reattach maps the view again
+ * AT THE SAME ADDRESS and such a register value stays valid. A failed reattach is not fatal: the
+ * caller logs an ERROR and the environment falls back to the two-write pwrite() transport, whose
+ * dispatcher the absence of the alias selects on its own (the detach zeroed the scrambled
+ * reference); the re-held range stays reserved for the process lifetime, so any stray decoded
+ * reference keeps faulting instead of waking into foreign memory. See
+ * the meta-rw-alias lemma of docs/engineering/libmdbx-invariants.md. The decoded address is
+ * never logged (the meta-rw-alias secrecy rule), only "detached"/"failed" facts are. */
+/* Windows only: the alias needs the remap when osal_mresize() will unmap the section, i.e. the
+ * MAY_UNMAP permission is set and the in-place NtExtendSection grow (which keeps the section and
+ * all its views alive) does not apply. POSIX: never - the alias is an independent VMA and the
+ * main mapping's mremap does not move it. */
+static bool dxb_alias_remap_needed(const MDBX_env *env, const unsigned mresize_flags, const size_t limit_bytes,
+                                   const size_t size_bytes) {
+  const bool in_place_grow = limit_bytes == env->dxb_mmap.limit && size_bytes > env->dxb_mmap.current &&
+                             imports.NtExtendSection != nullptr && (env->flags & MDBX_RDONLY) == 0;
+  return meta_rw_alias_present(env) && (mresize_flags & MDBX_MRESIZE_MAY_UNMAP) != 0 && !in_place_grow;
+}
+
+/* Holds the freed alias range for the remap window, best-effort, as osal_mresize() holds the
+ * main mapping's base after its own unmap: the hold must return the exact range (the reattach
+ * maps the view at st->base, and a writer frozen between the protocol stores may hold the
+ * decoded address in a register), while a failure only degrades the window - the reattach may
+ * find the range taken, and a frozen writer may wake into memory given to someone else. The
+ * tiny unmap-to-hold gap is the same one osal_mresize() accepts, so a hold failure is not fatal
+ * by itself. */
+static void dxb_alias_hold_window(MDBX_env *env, dxb_alias_remap_t *st) {
+  void *held = nullptr;
+  if (likely(osal_address_hold((uintptr_t)st->base, env->meta_rw.length, &held) == MDBX_SUCCESS)) {
+    eASSERT0(env, held == st->base);
+    st->held = true;
+  } else {
+    WARNING("%s", "unable to hold the freed alias range for the remap window, "
+                  "the reattach may fail or a frozen writer may hit a foreign page");
+  }
+}
+
+static int dxb_alias_detach_for_remap(MDBX_env *env, dxb_alias_remap_t *st) {
+  st->base = meta_rw_alias(env, env->dxb_mmap.base);
+  st->held = false;
+  st->unmapped = false;
+  /* the view goes FIRST: a range reservation over the still-mapped view would always fail with
+   * the conflicting-address status */
+  int rc = osal_alias_unmap(st->base, env->meta_rw.length, env->meta_rw.slot_span, env->meta_rw.guarded);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    /* the view may be still alive: keep the scrambled reference, the resize fails and the
+     * commit paths keep working with the intact alias - and the slot bookkeeping stays as is,
+     * for it still describes the live placement */
+    return rc;
+  }
+  /* the slot's whole reservation went with the unmap above: the alias is no longer a slot
+   * placement (the reattach restores the view alone) */
+  env->meta_rw.slot_span = 0;
+  st->unmapped = true;
+  env->meta_rw.scrambled = 0;
+  dxb_alias_hold_window(env, st);
+  return MDBX_SUCCESS;
+}
+
+static int dxb_alias_reattach_after_remap(MDBX_env *env, dxb_alias_remap_t *st) {
+  if (likely(!st->unmapped))
+    return MDBX_SUCCESS;
+  /* a section view cannot map inside a reservation, so the hold is released before the view;
+   * every failure below re-holds the range (best-effort) before the caller falls back to the
+   * pwrite transport: the re-held reservation is never released again, it keeps the decoded
+   * address inaccessible for the rest of the process lifetime, so a writer frozen between the
+   * protocol stores does not wake into memory given to someone else (a failed re-hold leaves
+   * that risk, the WARNING names it) */
+  if (st->held) {
+    /* the release failure must not be discarded: a surviving reservation would make the map
+     * below fail and the "failed reattach" message would blame the alias for the release's own
+     * error - report the release error as the fatal exit directly */
+    const int release_rc = osal_address_release(st->base, env->meta_rw.length);
+    st->held = false;
+    if (unlikely(release_rc != MDBX_SUCCESS))
+      return LOG_IFERR(release_rc);
+  }
+  if (!env->dxb_mmap.base || !env->dxb_mmap.section) {
+    /* the mapping itself is gone: the reattach has nothing to restore the alias against, the
+     * caller falls back to the pwrite transport */
+    dxb_alias_hold_window(env, st);
+    return MDBX_UNABLE_EXTEND_MAPSIZE;
+  }
+  /* the re-clamp of every re-place, through the one helper meta_rw_view_bytes(): the section
+   * osal_mresize() has just re-created may be smaller than the open-time length (a view may
+   * not exceed a section on Windows), and the section may sit below the file itself - when a
+   * shrink's osal_fsetsize() fails against the file another process still maps, the file
+   * keeps its old larger size while the section is re-created at the requested one, so the
+   * filesize-only clamp would leave the view longer than its section and fail the reattach
+   * fatally. The hold's release above used the old length, which is harmless: a MEM_RELEASE
+   * frees the whole allocation regardless of the size it is called with. */
+  env->meta_rw.length = meta_rw_view_bytes(env, env->meta_rw.length);
+  /* the view is restored PLAIN at the same address: the detach has already freed the guard
+   * flanks together with the view (each range is released exactly once), so the environment
+   * continues unguarded - the next detach/destroy unmaps the view alone. This includes the
+   * vetoed-raise path, where the detach proved unnecessary (the refusal came before the unmap). */
+  void *base = nullptr;
+  int rc = osal_alias_map(&env->dxb_mmap, env->meta_rw.length, st->base, &base);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    dxb_alias_hold_window(env, st);
+    return rc;
+  }
+  if (unlikely(base != st->base)) {
+    /* the freed range was taken meanwhile (the hold is released before the view, for a section
+     * view cannot map inside a reservation) and the hint came out elsewhere - a writer frozen
+     * between the protocol stores holds the old address in a register, so an alias at any other
+     * address is unusable, like any other reattach refusal: the caller falls back to the pwrite
+     * transport */
+    LOG_IFERR(osal_alias_unmap(base, env->meta_rw.length, 0, false));
+    dxb_alias_hold_window(env, st);
+    return MDBX_UNABLE_EXTEND_MAPSIZE;
+  }
+  rc = meta_rw_alias_coherence(env, base);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    (void)osal_alias_unmap(base, env->meta_rw.length, 0, false);
+    dxb_alias_hold_window(env, st);
+    return rc;
+  }
+  env->meta_rw.guarded = false;
+  meta_rw_alias_ref_set(env, base);
+  return MDBX_SUCCESS;
+}
+#else  /* Windows */
+/* POSIX: the alias is an independent VMA of the same file, the main mapping's mremap (MAYMOVE
+ * included) does not move it, and no detach/reattach is needed around osal_mresize(); the stubs
+ * keep the call sites in dxb_resize() platform-uniform. A moved base instead re-places the alias
+ * relative to the new base, see meta_rw_alias_relocate_after_move() and its call site below. */
+MDBX_MAYBE_UNUSED static bool dxb_alias_remap_needed(const MDBX_env *env, const unsigned mresize_flags,
+                                                     const size_t limit_bytes, const size_t size_bytes) {
+  (void)env;
+  (void)mresize_flags;
+  (void)limit_bytes;
+  (void)size_bytes;
+  return false;
+}
+MDBX_MAYBE_UNUSED static int dxb_alias_detach_for_remap(MDBX_env *env, dxb_alias_remap_t *st) {
+  (void)env;
+  (void)st;
+  return MDBX_SUCCESS;
+}
+MDBX_MAYBE_UNUSED static int dxb_alias_reattach_after_remap(MDBX_env *env, dxb_alias_remap_t *st) {
+  (void)env;
+  (void)st;
+  return MDBX_SUCCESS;
+}
 #endif /* Windows */
 
+/* Resizes the datafile mapping per the request. A grow within the current limit extends in place
+ * (NtExtendSection on Windows) and never moves anything. A grow of the limit re-creates the mapping
+ * and RELOCATES its base when the move is permitted and no live transaction of this process holds
+ * pointers into the mapping (the reader-slot scan and the NOSTICKYTHREADS case below), refusing
+ * MDBX_UNABLE_EXTEND_MAPSIZE otherwise. The read-write meta alias is detached before and reattached
+ * after the un-map/remap at the same address (the meta-rw-alias lemma of
+ * docs/engineering/libmdbx-invariants.md); on POSIX, where the alias is an independent VMA that
+ * never moves with the base, a moved base instead triggers the relocation of the alias below the
+ * new base, for the old address would cap every further raise (see meta_rw_alias_relocate_after_move()). */
 __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t size_pgno, pgno_t limit_pgno,
                       unsigned mresize_flags) {
   /* the request as passed by the caller, before the platform-specific
@@ -27597,6 +30616,11 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
    * moving it): this defines the limit-clamping below, the reader-scan/veto
    * path and the exact-size expectations */
   const bool remap_requested = (requested & txn_unmap_or_move_allowed) != 0;
+  /* The meta-alias remap state across the un-map/remap window (Windows; the POSIX stubs are
+   * no-ops, the alias is an independent VMA there and never moves). Initialized at the
+   * declaration, for the gotos below jump over nothing. */
+  dxb_alias_remap_t alias_remap = {nullptr, false, false};
+  bool alias_detached = false;
   /* Acquire guard to avoid collision between read and write txns
    * around geo_in_bytes and dxb_mmap */
 #if IS_WINDOWS
@@ -27629,8 +30653,8 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
     imports.srwl_AcquireShared(&env->remap_lock);
   } else {
     /* NOTE: deliberately no fallback to the blocking srwl_AcquireExclusive()
-     * here — that is exactly the #154 deadlock, since a reader may hold the
-     * lock shared for an unbounded time. Deferring is always safe. */
+     * here — that is exactly the https://github.com/Mithril-mine/libmdbx-devel/issues/154 deadlock, since a reader may
+     * hold the lock shared for an unbounded time. Deferring is always safe. */
     rc = windows_remap_lock_exclusive(env, mresize_flags);
     if (unlikely(rc != MDBX_SUCCESS)) {
       osal_fastmutex_release(&env->resize_mutex);
@@ -27684,11 +30708,51 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
   if (limit_bytes == env->dxb_mmap.limit && size_bytes == env->dxb_mmap.current && size_bytes == env->dxb_mmap.filesize)
     goto bailout;
 
+  /* Under MDBX_NOSTICKYTHREADS any thread of this process may work with the database and none of
+   * them can be frozen or vetted, so a base move is refused on both platforms: osal_mresize()
+   * takes its probe/refusal arms without the move and relocates nothing. The strip only needs to
+   * sit above the first consumer of mresize_flags - the Windows probe fallthrough and the POSIX
+   * mremap() flags both read it, while the Windows exclusive-lock takeover above is unaffected,
+   * for it decides by the requested flags. On POSIX the veto below additionally strips MAY_UNMAP
+   * for a raise, so no same-address un-map/remap of a larger extent runs under the flag there. */
+  if ((env->flags & MDBX_NOSTICKYTHREADS) != 0)
+    mresize_flags &= ~MDBX_MRESIZE_MAY_MOVE;
+
+#if IS_WINDOWS
   /* При использовании MDBX_NOSTICKYTHREADS с транзакциями могут работать любые
    * потоки и у нас нет информации о том, какие именно. Поэтому нет возможности
    * выполнить remap-действия требующие приостановки работающих с БД потоков. */
   if ((env->flags & MDBX_NOSTICKYTHREADS) == 0) {
-#if IS_WINDOWS
+    /* The Windows twin of the POSIX reader-scan veto (see the POSIX arm below): a base move
+     * invalidates every pointer of this process's live transactions — the suspension freezes their
+     * threads, but on resume the snapshots and cursor stacks point at the old mapping. So a raise
+     * with the move permission strips it when the caller's own write transaction holds the
+     * mapping, or when a reader slot of this process is live (the caller's own slot counts when
+     * its transaction is live, like in the POSIX scan); the same-address un-map/remap keeps all
+     * these pointers valid. The exclusive remap-lock held here bars slot binding/unbinding, for
+     * lck_rdt_lock() takes it shared first. */
+    if (remap_requested && limit_bytes != env->dxb_mmap.limit) {
+      if (env->txn)
+        /* the base address of the mapping can't be changed since
+         * the write transaction of the caller holds pointers into it */
+        mresize_flags &= ~MDBX_MRESIZE_MAY_MOVE;
+      else if (env->lck_mmap.lck) {
+        const reader_slot_t *const own = thread_rthc_get(env->me_txkey);
+        const size_t snap_nreaders = rdt_count(env, env->lck_mmap.lck);
+        for (size_t i = 0; i < snap_nreaders; ++i) {
+          if (env->lck_mmap.lck->rdt[i].pid.weak == (size_t)env->registered_livepid &&
+              (&env->lck_mmap.lck->rdt[i] != own ||
+               safe64_read(&env->lck_mmap.lck->rdt[i].txnid) < SAFE64_INVALID_THRESHOLD)) {
+            /* the base address of the mapping can't be changed since the other
+             * reader thread from this process may start reading at any time,
+             * or the reader of this thread holds a snapshot (a parked one too) */
+            mresize_flags &= ~MDBX_MRESIZE_MAY_MOVE;
+            break;
+          }
+        }
+      }
+    }
+
     /* A shrink is platform-specific: on POSIX the datafile is just truncated in place (ftruncate) with the
      * mapping kept at the same base address, but on Windows the OS kernel is unable to shrink a file while it
      * is mapped (a mapped section cannot be truncated), so there a shrink needs the un-map/remap, which must
@@ -27730,47 +30794,54 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
        * allowed only when it was requested */
       mresize_flags |= txn_unmap_allowed;
     }
-#else  /* Windows */
-    lck_t *const lck = env->lck_mmap.lck;
-    if (remap_requested && limit_bytes != env->dxb_mmap.limit) {
-      if (env->txn)
-        /* the base address of the mapping can't be changed since
-         * the write transaction of the caller holds pointers into it.
-         *
-         * NOTE: this veto is a temporary workaround treating the symptom;
-         * it must be removed during the refactoring per
-         * https://github.com/Mithril-mine/libmdbx-devel/issues/424, when
-         * dxb_resize() will check the base address change after resizing
-         * and adjust the cursor stacks (including the on-stack cursors)
-         * instead of prohibiting the move. */
-        mresize_flags &= ~(MDBX_MRESIZE_MAY_UNMAP | MDBX_MRESIZE_MAY_MOVE);
-      else if (lck) {
-        int err = lck_rdt_lock(env) /* lock readers table until remap done */;
-        if (unlikely(MDBX_IS_ERROR(err))) {
-          rc = err;
-          goto bailout;
-        }
-        should_unlock_rdt = true;
+  }
+#else  /* POSIX */
+  lck_t *const lck = env->lck_mmap.lck;
+  /* The base of the mapping can't be changed when a transaction or a reader of this process holds
+   * pointers into it, and under MDBX_NOSTICKYTHREADS no thread can be frozen or vetted at all -
+   * a raise then refuses instead of re-mapping (the MAP_FIXED leg of the same-address remap would
+   * map the larger extent over whatever occupies the room on the platforms without
+   * MAP_FIXED_NOREPLACE), while the in-place shrink and the same-base growth stay as they are. */
+  if (remap_requested && limit_bytes != env->dxb_mmap.limit) {
+    if ((env->flags & MDBX_NOSTICKYTHREADS) != 0)
+      mresize_flags &= ~(MDBX_MRESIZE_MAY_UNMAP | MDBX_MRESIZE_MAY_MOVE);
+    else if (env->txn)
+      /* the base address of the mapping can't be changed since
+       * the write transaction of the caller holds pointers into it.
+       *
+       * NOTE: this veto is a temporary workaround treating the symptom;
+       * it must be removed during the refactoring per
+       * https://github.com/Mithril-mine/libmdbx-devel/issues/424, when
+       * dxb_resize() will check the base address change after resizing
+       * and adjust the cursor stacks (including the on-stack cursors)
+       * instead of prohibiting the move. */
+      mresize_flags &= ~(MDBX_MRESIZE_MAY_UNMAP | MDBX_MRESIZE_MAY_MOVE);
+    else if (lck) {
+      int err = lck_rdt_lock(env) /* lock readers table until remap done */;
+      if (unlikely(MDBX_IS_ERROR(err))) {
+        rc = err;
+        goto bailout;
+      }
+      should_unlock_rdt = true;
 
-        /* looking for readers from this process */
-        const reader_slot_t *const own = thread_rthc_get(env->me_txkey);
-        const size_t snap_nreaders = rdt_count(env, lck);
-        for (size_t i = 0; i < snap_nreaders; ++i) {
-          if (lck->rdt[i].pid.weak == (size_t)env->registered_livepid &&
-              (&lck->rdt[i] != own || safe64_read(&lck->rdt[i].txnid) < SAFE64_INVALID_THRESHOLD)) {
-            /* the base address of the mapping can't be changed since the other
-             * reader thread from this process may start reading at any time,
-             * or the reader of this thread holds a snapshot (a parked one too). */
-            lck_rdt_unlock(env);
-            should_unlock_rdt = false;
-            mresize_flags &= ~(MDBX_MRESIZE_MAY_UNMAP | MDBX_MRESIZE_MAY_MOVE);
-            break;
-          }
+      /* looking for readers from this process */
+      const reader_slot_t *const own = thread_rthc_get(env->me_txkey);
+      const size_t snap_nreaders = rdt_count(env, lck);
+      for (size_t i = 0; i < snap_nreaders; ++i) {
+        if (lck->rdt[i].pid.weak == (size_t)env->registered_livepid &&
+            (&lck->rdt[i] != own || safe64_read(&lck->rdt[i].txnid) < SAFE64_INVALID_THRESHOLD)) {
+          /* the base address of the mapping can't be changed since the other
+           * reader thread from this process may start reading at any time,
+           * or the reader of this thread holds a snapshot (a parked one too). */
+          lck_rdt_unlock(env);
+          should_unlock_rdt = false;
+          mresize_flags &= ~(MDBX_MRESIZE_MAY_UNMAP | MDBX_MRESIZE_MAY_MOVE);
+          break;
         }
       }
     }
-#endif /* ! Windows */
   }
+#endif /* ! Windows */
 
   const pgno_t aligned_munlock_pgno =
       (mresize_flags & (MDBX_MRESIZE_MAY_UNMAP | MDBX_MRESIZE_MAY_MOVE)) ? 0 : bytes2pgno(env, size_bytes);
@@ -27826,8 +30897,47 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
       env->lck->discarded_tail.weak = size_pgno;
   }
 
+  /* Detach the alias when the resize MAY un-map and re-create the section (what
+   * dxb_alias_remap_needed() decides). Everything that reaches the unmap holds the exclusive
+   * remap-lock with the writer thread frozen or being the current thread, so no concurrent store
+   * can use the alias meanwhile. A raise refused before the un-map (osal_mresize()'s probe, with
+   * the move stripped above) costs one needless detach/reattach here and the guard flanks - see
+   * the reattach below. */
+  if (dxb_alias_remap_needed(env, mresize_flags, limit_bytes, size_bytes)) {
+    const int alias_rc = dxb_alias_detach_for_remap(env, &alias_remap);
+    if (unlikely(alias_rc != MDBX_SUCCESS)) {
+      rc = alias_rc;
+      goto bailout;
+    }
+    alias_detached = true;
+  }
+
   rc = osal_mresize(mresize_flags, &env->dxb_mmap, size_bytes, limit_bytes);
   eASSERT0(env, env->dxb_mmap.limit >= env->dxb_mmap.current);
+
+  if (rc == MDBX_SUCCESS && env->dxb_mmap.base != prev_map) {
+    /* The base moved away from under the meta alias (the POSIX mremap(MAYMOVE) or the un-map/remap
+     * leg): re-place the alias relative to the new base, for on a top-down move its old address is
+     * now above the base - the place that must stay free for the geometry changes, so the next
+     * raise (a foreign one at the start of a transaction included) would refuse
+     * MDBX_UNABLE_EXTEND_MAPSIZE because of the process's OWN alias (the relocate itself skips an
+     * alias already below the moved base, i.e. a base moved up). On Windows the alias is detached
+     * across the remap window and reattached at its old address (the frozen-writer protocol), so
+     * the relocation is a no-op there. The gate is the success of the resize itself: a base that
+     * moved with a failing code leaves the alias unrelocated at its old address - valid, only the
+     * raises stay capped until a next successful raise, which heals the capping itself: on POSIX
+     * its relocation re-places the alias below the moved base, on Windows the next raise detaches
+     * the alias, freeing the room, and proceeds. A failure after the relocation's own unmap
+     * retires the alias: the caller falls back to the pwrite transport, mirroring the
+     * failed-reattach bailout below. */
+    const int alias_rc = meta_rw_alias_relocate_after_move(env);
+    if (unlikely(alias_rc != MDBX_SUCCESS)) {
+      /* the fallback policy: the failed re-place has already zeroed the scrambled reference, so
+       * the dispatcher takes the two-write pwrite pair from now on; the resize's own outcome is
+       * kept - an alias loss only degrades the transport, never the outcome of this resize */
+      ERROR("the meta rw alias relocation failed, errcode %d - falling back to the pwrite meta commit", alias_rc);
+    }
+  }
 
   if (rc == MDBX_SUCCESS) {
     eASSERT0(env, limit_bytes == env->dxb_mmap.limit);
@@ -27848,6 +30958,18 @@ __cold int dxb_resize(MDBX_env *const env, const pgno_t allocated_pgno, pgno_t s
   }
 
 bailout:
+  /* the reattach runs on every exit past the detach, the error exits included; a failure is not
+   * fatal - the fallback policy: the detach has already zeroed the scrambled reference, so the
+   * dispatcher takes the two-write pwrite pair, and both this commit and the whole environment
+   * continue with it until the close. The re-held reservation stays for the process lifetime (a
+   * writer frozen between the protocol stores never wakes into foreign memory) and no further
+   * detach ever happens (no alias, no remap need). The remap's own rc is kept as is: an alias
+   * loss only degrades the transport, never the outcome of this resize. */
+  if (alias_detached) {
+    const int alias_rc = dxb_alias_reattach_after_remap(env, &alias_remap);
+    if (unlikely(alias_rc != MDBX_SUCCESS))
+      ERROR("the meta rw alias reattach failed, errcode %d - falling back to the pwrite meta commit", alias_rc);
+  }
   if (rc == MDBX_SUCCESS) {
     eASSERT0(env, env->dxb_mmap.limit >= env->dxb_mmap.current);
     eASSERT0(env, limit_bytes == env->dxb_mmap.limit);
@@ -28280,12 +31402,25 @@ __cold int env_open(MDBX_env *env, mdbx_mode_t mode) {
    *       - не использовать O_DSYNC и вызывать fdatasync() после записи данных.
    *
    *      На Windows же следует минимизировать использование FlushFileBuffers()
-   *      из-за проблем с производительностью. Поэтому на Windows в режиме
-   *      MDBX_NOMETASYNC:
-   *       - мета обновляется через дескриптор без FILE_FLAG_WRITE_THROUGH;
-   *       - перед началом записи данных вызывается FlushFileBuffers(), если
-   *         meta_sync_txnid не совпадает с последней записанной мета;
-   *       - данные записываются через дескриптор с FILE_FLAG_WRITE_THROUGH.
+   *      из-за проблем с производительностью. В режиме MDBX_NOMETASYNC
+   *      на Windows сброс выполняется на каждом коммите: этот режим исключён
+   *      из write-through пути (см. durable_iopath ниже), поэтому дескриптор
+   *      данных с FILE_FLAG_WRITE_THROUGH не открывается, fd4meta остаётся
+   *      на буферизованном lazy_fd, т.е. данные и мета пишутся через обычный
+   *      буферизованный дескриптор, а dxb_sync_locked() на коммите с
+   *      несброшенными страницами данных выполняет сброс через osal_fsync().
+   *
+   *      Убрать такой сброс полностью нельзя, пока мета остаётся отложенной:
+   *      CoW-инвариант требует, чтобы мета предыдущей транзакции была
+   *      закреплена на носителе до переиспользования освобождённых ею
+   *      страниц. Но гранулярный сброс osal_fsync()
+   *      (`@anchor:windows-msync-fsync-granularity`) снимает его основную
+   *      боль: при неизменившемся размере файла сброс коммита не платит запись
+   *      метаданных файла, т.е. для мелких транзакций больше не платит полный
+   *      FlushFileBuffers() (там, где система не обслуживает гранулярный сброс
+   *      - Windows 7 и более ранние, Wine, ReFS и прочие не-NTFS - срабатывает откат
+   *      к тому же полному FlushFileBuffers()), см.
+   *      https://github.com/Mithril-mine/libmdbx-devel/issues/847
    *
    *   3) В режиме MDBX_SAFE_NOSYNC - O_DSYNC нет смысла использовать, пока не
    *      будет реализована возможность полностью асинхронной "догоняющей"
@@ -28330,10 +31465,11 @@ __cold int env_open(MDBX_env *env, mdbx_mode_t mode) {
    * scatter/gather, которые работают в обход проблемного unified page
    * cache и поэтому почти бесполезны в libmdbx).
    *
-   * При этом всё еще хуже при использовании FlushFileBuffers(), что также
-   * требуется после FlushViewOfFile() в режиме MDBX_WRITEMAP. Поэтому
-   * на Windows вместо FlushViewOfFile() и FlushFileBuffers() следует
-   * использовать запись через дескриптор с FILE_FLAG_WRITE_THROUGH.
+   * При этом всё еще хуже при использовании FlushFileBuffers() (теперь -
+   * гранулярного osal_fsync(), который требуется после FlushViewOfFile()
+   * в режиме MDBX_WRITEMAP). Поэтому на Windows вместо FlushViewOfFile()
+   * и FlushFileBuffers() следует использовать запись через дескриптор
+   * с FILE_FLAG_WRITE_THROUGH.
    *
    * В свою очередь, запись с FILE_FLAG_WRITE_THROUGH дешевле/быстрее
    * при использовании FILE_FLAG_OVERLAPPED. В результате, на Windows
@@ -28456,6 +31592,7 @@ __cold int env_open(MDBX_env *env, mdbx_mode_t mode) {
          ((mode & S_IRGRP) ? /* +write if readable by group */ S_IWGRP : 0) |
          ((mode & S_IROTH) ? /* +write if readable by others */ S_IWOTH : 0);
 #endif /* !Windows */
+  /* @anchor: env-open-lck-rc-propagate */
   const int lck_rc = lck_setup(env, mode);
   if (unlikely(MDBX_IS_ERROR(lck_rc)))
     return LOG_IFERR(lck_rc);
@@ -28586,6 +31723,11 @@ __cold int env_close(MDBX_env *env, bool resurrect_after_fork) {
 
   if (env->lck)
     munlock_all(env);
+
+  /* the alias view goes FIRST: rthc_remove() below ends in lck_destroy(), which unmaps the main
+   * mapping and releases the locks, and a mapped section must lose ALL its views (the alias is
+   * one of them) before that */
+  meta_rw_alias_destroy(env);
 
   rthc_lock();
   int rc = rthc_remove(env);
@@ -30053,7 +33195,7 @@ done:
   if (likely((flags & ALLOC_RESERVE) == 0)) {
     /* USDT mdbx:alloc__source (pgno, mode): report page-allocation source,
      * mode: 0=gc-reclaimed, 1=tail-of-unallocated, 2=grow-datafile.
-     * See skynet/probes.md. */
+     * See docs/engineering/probe-bus.md. */
     MDBX_DTRACE2(alloc__source, (uint64_t)(pgno ? pgno : txn->geo.first_unallocated),
                  (uint32_t)(pgno ? 0 : (grew ? 2 : 1)));
     if (pgno) {
@@ -31473,7 +34615,7 @@ static int gc_fill_returned(MDBX_txn *txn, gcu_t *ctx) {
 
 int gc_update(MDBX_txn *txn, gcu_t *ctx) {
   TRACE("\n>>> @%" PRIaTXN, txn->txnid);
-  /* USDT mdbx:commit__gc_update__begin (txnid, loop): see skynet/probes.md */
+  /* USDT mdbx:commit__gc_update__begin (txnid, loop): see docs/engineering/probe-bus.md */
   MDBX_DTRACE2(commit__gc_update__begin, (uint64_t)txn->txnid, (uint32_t)ctx->loop);
   MDBX_env *const env = txn->env;
   ctx->cursor.next = txn->cursors[FREE_DBI];
@@ -31607,7 +34749,7 @@ bailout:
   env->lck->pgops.gc_prof.wloops += (uint32_t)ctx->loop;
 #endif /* MDBX_ENABLE_PROFGC */
   TRACE("<<< %u loops, rc = %d\n", ctx->loop, err);
-  /* USDT mdbx:commit__gc_update__end (txnid, rc): see skynet/probes.md */
+  /* USDT mdbx:commit__gc_update__end (txnid, rc): see docs/engineering/probe-bus.md */
   MDBX_DTRACE2(commit__gc_update__end, (uint64_t)txn->txnid, (int32_t)err);
   return err;
 }
@@ -31636,10 +34778,14 @@ extern const IMAGE_TLS_DIRECTORY _tls_used;
  * automatically call DllMain() from our mdbx.dll */
 #pragma comment(linker, "/ENTRY:DllMain")
 
-#if defined(_M_IX86) || defined(_X86_)
+#if (defined(_M_IX86) || defined(_X86_)) && defined(_MSC_VER)
 /*
- * The following two names are automatically created by the linker for any
- * image that has the safe exception table present.
+ * The following two names are automatically created by the MSVC linker for
+ * any image that has the safe exception table present; GNU ld creates them
+ * never, and _DEBUG is never defined under mingw gcc, so without the
+ * _MSC_VER guard the block activated on the mingw-32 shared CRT-free legs
+ * of both build types and their DLL link failed with the unresolved
+ * references (issue https://github.com/Mithril-mine/libmdbx-devel/issues/923).
  */
 extern PVOID __safe_se_handler_table[]; /* base of safe handler entry table */
 extern BYTE __safe_se_handler_count;    /* absolute symbol whose address is the count of table entries */
@@ -32074,6 +35220,7 @@ __dll_export
 #endif /* __BYTE_ORDER__ */
     " BIGFOOT=" MDBX_STRINGIFY(MDBX_ENABLE_BIGFOOT)
     " ENV_CHECKPID=" MDBX_ENV_CHECKPID_CONFIG
+    " ARCH_TSO=" MDBX_ARCH_TSO_CONFIG
     " TXN_CHECKOWNER=" MDBX_TXN_CHECKOWNER_CONFIG
     " 64BIT_ATOMIC=" MDBX_64BIT_ATOMIC_CONFIG
     " 64BIT_CAS=" MDBX_64BIT_CAS_CONFIG
@@ -32103,8 +35250,10 @@ __dll_export
     " _GNU_SOURCE=NO"
 #endif /* _GNU_SOURCE */
 #ifdef __APPLE__
-    " MDBX_APPLE_SPEED_INSTEADOF_DURABILITY=" MDBX_STRINGIFY(MDBX_APPLE_SPEED_INSTEADOF_DURABILITY)
+    " APPLE_SPEED_INSTEADOF_DURABILITY=" MDBX_STRINGIFY(MDBX_APPLE_SPEED_INSTEADOF_DURABILITY)
 #endif /* MacOS */
+    " META_RW_ALIAS=" MDBX_STRINGIFY(MDBX_META_RW_ALIAS)
+    " META_RW_GUARD=" MDBX_STRINGIFY(MDBX_META_RW_GUARD)
 #if IS_WINDOWS
     " WITHOUT_MSVC_CRT=" MDBX_STRINGIFY(MDBX_WITHOUT_MSVC_CRT)
     " NATIVE_SEH=" MDBX_STRINGIFY(MDBX_NATIVE_SEH)
@@ -32530,6 +35679,7 @@ __cold static int lck_setup_locked(MDBX_env *env, int lck_seize_rc) {
   lck_t *lck = env->lck_mmap.lck;
   if (lck_seize_rc == MDBX_RESULT_TRUE) {
     /* If we succeed got exclusive lock, then nobody is using the lock region and we should initialize LCK-file. */
+    /* @anchor: lck-setup-locked-memset-wipe */
     memset(lck, 0, (size_t)size);
     jitter4testing(false);
     lck->magic_and_version = MDBX_LOCK_MAGIC;
@@ -32542,8 +35692,9 @@ __cold static int lck_setup_locked(MDBX_env *env, int lck_seize_rc) {
       return invalid ? MDBX_INVALID : MDBX_VERSION_MISMATCH;
     }
     if (lck->os_and_format != MDBX_LOCK_FORMAT) {
-      ERROR("lock region has os/format signature 0x%" PRIx32 ", expected 0x%" PRIx32, lck->os_and_format,
-            MDBX_LOCK_FORMAT);
+      ERROR("lock region has os/format signature 0x%" PRIx32 ", expected 0x%" PRIx32
+            " (it was made by a libmdbx built for another OS, word width or locking flavor)",
+            lck->os_and_format, MDBX_LOCK_FORMAT);
       return MDBX_VERSION_MISMATCH;
     }
   }
@@ -32572,6 +35723,36 @@ __cold static int lck_setup_locked(MDBX_env *env, int lck_seize_rc) {
   return lck_seize_rc;
 }
 
+/* Closes the given descriptor of a lck-file and takes an in-process sibling's
+ * classic locks back, see lck.h for the contract. */
+__cold void lck_closefile_restoring_sibling(MDBX_env *const key_holder, const mdbx_filehandle_t fd) {
+  rthc_lock();
+  MDBX_env *const sibling = osal_fileid_is_set(&key_holder->lck_fileid) ? rthc_sibling_find(key_holder) : nullptr;
+  const int close_rc = osal_closefile(fd);
+  if (unlikely(close_rc != MDBX_SUCCESS))
+    ERROR("%s, err %u", "close of a lck-file descriptor", close_rc);
+  /* The restore follows a failed close as well: whether that close dropped the
+   * bytes is what a failed close leaves unknown, and taking back locks the
+   * process still holds changes nothing. The code is dropped on purpose: the
+   * failure is logged and the sibling is failed by lck_sibling_restore()
+   * itself, while the result of the caller's own operation (an open failing
+   * for its own reason, a removal done or refused) is not the restore's to
+   * change. */
+  if (sibling)
+    (void)lck_sibling_restore(sibling);
+  rthc_unlock();
+}
+
+__cold bool lck_inprocess_sibling(const MDBX_env *const key_holder) {
+  if (!osal_fileid_is_set(&key_holder->lck_fileid))
+    return false;
+  rthc_lock();
+  const bool found = rthc_sibling_find(key_holder) != nullptr;
+  rthc_unlock();
+  return found;
+}
+
+/* @anchor: lck-setup-entry-conditions */
 __cold int lck_setup(MDBX_env *env, mdbx_mode_t mode) {
   eASSERT0(env, env->lazy_fd != INVALID_HANDLE_VALUE);
   eASSERT0(env, env->lck_mmap.fd == INVALID_HANDLE_VALUE);
@@ -32607,15 +35788,18 @@ __cold int lck_setup(MDBX_env *env, mdbx_mode_t mode) {
   MPROBE_FAULT(lck_setup_eacces, err);
   if (err != MDBX_SUCCESS) {
     switch (err) {
+    /* @anchor: lck-setup-eaccess-exclusive-branch */
     case MDBX_EACCESS:
     case MDBX_EPERM:
       if (F_ISSET(env->flags, MDBX_RDONLY | MDBX_EXCLUSIVE))
         break;
       __fallthrough /* fall through */;
+    /* @anchor: lck-setup-rofs-verdict */
     case MDBX_ENOFILE:
     case MDBX_EROFS:
       if (env->flags & MDBX_RDONLY) {
         /* ENSURE the file system is read-only */
+        /* @anchor: lck-setup-rofs-check-call */
         int err_rofs = osal_check_fs_rdonly(env->lazy_fd, env->pathname.lck, err);
         if (err_rofs == MDBX_SUCCESS ||
             /* ignore ERROR_NOT_SUPPORTED for exclusive mode */
@@ -32625,29 +35809,50 @@ __cold int lck_setup(MDBX_env *env, mdbx_mode_t mode) {
           err = err_rofs;
       }
       __fallthrough /* fall through */;
+    /* @anchor: lck-setup-clean-failure-default */
     default:
       ERROR("unable to open lck-file %" MDBX_PRIsPATH ", env-flags 0x%X, err %d", env->pathname.lck, env->flags, err);
       return err;
     }
 
     /* LY: without-lck mode (e.g. exclusive or on read-only filesystem) */
+    /* @anchor: lck-setup-without-lck-entry */
     env->lck_mmap.fd = INVALID_HANDLE_VALUE;
     /* and there is nothing to match the neighbors by */
     env->lck_fileid.a = env->lck_fileid.b = 0;
     NOTICE("continue %" MDBX_PRIsPATH " within without-lck mode, env-flags 0x%X, lck-error %d", env->pathname.dxb,
            env->flags, err);
   } else {
+    /* @anchor: lck-setup-locked-normal-path */
     bool should_check_neighbors = IS_WINDOWS;
     const osal_fileid_t previous = env->lck_fileid;
     err = osal_fileid_by_fd(lck_fd, &env->lck_fileid);
+    /* Test-only fault site: inject the failure of the identity query of the
+     * just-opened lck descriptor, reaching the failure branch below. */
+    MPROBE_FAULT(lck_setup_fileid_err, err);
+    /* @anchor: lck-setup-fileid-failure-restore */
     if (unlikely(err != MDBX_SUCCESS)) {
-      osal_closefile(lck_fd);
+      /* The failed query's result is discarded, not saved over the pending
+       * lck-fileid: the restore looks the sibling up by the pending identity,
+       * the one formed early by the pathname stat in env_open(). The lookup
+       * may miss for two reasons, and they are not the same. The pending
+       * identity was never set (the pathname stat's failure is ignored in
+       * env_open(), e.g. for a just-created lck-file): there is nothing to
+       * look up, the restore is skipped. The identity is stale (the lck-file
+       * has been replaced between the stat and the open, which the success
+       * path re-verifies below): the lookup can find a sibling registered
+       * with that stale identity - of the replaced file, whose locks this
+       * close of the new file did not drop - and the restore then acts on
+       * that sibling without the drop that justifies it. */
+      env->lck_fileid = previous;
+      lck_closefile_restoring_sibling(env, lck_fd);
       return err;
     }
     /* Re-verify the actuality of the lck-fileid captured early by the pathname stat
      * (a concurrent rename/replace could swap the file in-between), and publish the fileid
      * before the descriptor, separated by the producer fence: any opener that sees the descriptor
      * will see the matching fileid after the acquire barrier in the neighbors-check. */
+    /* @anchor: lck-fileid-reverify-posix-only */
     if (osal_fileid_is_set(&previous) && !IS_WINDOWS && !osal_fileid_eq(&env->lck_fileid, &previous)) {
       WARNING("%s", "the lck-file has been replaced after its identity was captured, using the opened one");
       should_check_neighbors = true;
@@ -32686,6 +35891,803 @@ __cold int lck_setup(MDBX_env *env, mdbx_mode_t mode) {
 void env_clear_incore_cache(const MDBX_env *const env) {
   memset(env->lck->mincore_cache.begin, -1, sizeof(env->lck->mincore_cache.begin));
 }
+
+/*----------------------------------------------------------------------------*/
+/* The dead-owner recovery of the POSIX locking flavors whose lock a dead owner
+ * leaves taken. The outcome funnels of the lock and the unlock that every
+ * flavor shares are the inline helpers of src/lck.h. */
+
+#if !IS_WINDOWS && (MDBX_LOCKING == MDBX_LOCKING_SYSV || MDBX_LOCKING == MDBX_LOCKING_POSIX2008 ||                     \
+                    MDBX_LOCKING == MDBX_LOCKING_FUTEX)
+__cold int lck_ipclock_ownerdead_hosed(MDBX_env *env, const osal_ipclock_t *ipc) {
+  /* We own the mutex. The env is hosed if the dead thread was ours. */
+  const bool rlocked = ipc == &env->lck->rdt_lock;
+  int rc = MDBX_SUCCESS;
+  if (!rlocked && unlikely(env->txn)) {
+    env->flags |= ENV_FATAL_ERROR;
+    env->txn = nullptr;
+    rc = MDBX_PANIC;
+  }
+  WARNING("%clock owner died, %s", (rlocked ? 'r' : 'w'), (rc ? "this process' env is hosed" : "recovering"));
+  return rc;
+}
+#endif /* !IS_WINDOWS && (SYSV || POSIX2008 || FUTEX) */
+
+#if !IS_WINDOWS && (MDBX_LOCKING == MDBX_LOCKING_SYSV || MDBX_LOCKING == MDBX_LOCKING_FUTEX)
+__cold int lck_ipclock_ownerdead_recover(MDBX_env *env, osal_ipclock_t *ipc) {
+  const int rc = lck_ipclock_ownerdead_hosed(env, ipc);
+  const int check_rc = mvcc_cleanup_dead(env, ipc == &env->lck->rdt_lock, nullptr);
+  return (rc == MDBX_SUCCESS) ? ((check_rc == MDBX_SUCCESS) ? MDBX_RESULT_TRUE : check_rc) : rc;
+}
+#endif /* !IS_WINDOWS && (SYSV || FUTEX) */
+
+#if !(defined(_WIN32) || defined(_WIN64) || defined(_WINDOWS))
+
+/*----------------------------------------------------------------------------*
+ * The MDBX_LOCKING_FUTEX flavor: a hand-made robust interprocess mutex on the
+ * OS-agnostic wait-on-address mechanics.
+ *
+ * The mutex is the 64-bit `owner` word of osal_ipclock_t in the shared
+ * lck-file mapping (layout-lck.h). The word 0 means unlocked; any other value
+ * is the holder's generation {stamp31 << 32 | pid32}, and in its top bit the
+ * flag that somebody may be waiting for the release. The sleep and the wake
+ * are bound by the osal (src/osal/posix/osal-futex.c), currently the macOS
+ * 14.4+ public os_sync_wait_on_address(): in the SHARED mode for the words of
+ * the mapping, which matches the waiters by the shared memory rather than by
+ * the process, and in the process-local mode for the stub of a lck-less
+ * environment. The same mechanics is portable to the other futex-like kernels
+ * (OpenBSD futex(2), Haiku, ...) by an osal binding, with no change here.
+ *
+ * The stamp is one random nonce per process, in the 31 bits under the waiters
+ * flag. It is minted at the creation of the first environment of the process
+ * (lck_ipclock_stubinit), i.e. before any word - shared or process-local -
+ * can exist. A forked child drops the inherited nonce at once
+ * (lck_futex_afterfork) and mints its own at its next environment creation,
+ * or at its next open of a lock file: so every word a process writes carries
+ * one generation, and a generation names one run of one process. Without the
+ * re-mint, a word left by a parent that died holding it would read as the own
+ * generation of a descendant for which the kernel re-uses the parent's pid -
+ * never probed, never reclaimed. A nonce equal to a dead predecessor's (a
+ * 2^-31 chance) has that effect for that one process: the stall is the safe
+ * failure, a wrong reclamation never is.
+ *
+ * An lck-less environment inherited across a fork reaches neither mint: the
+ * child did not create it, and its resurrect either opens a lock file, which
+ * mints, or leaves it lck-less. Such an environment is read-only and has no
+ * basal transaction; every path to the write-lock word refuses MDBX_RDONLY or
+ * needs that transaction, and every path to the reader-table word needs the
+ * lock-file mapping. The exclusive kind is refused MDBX_BUSY at the
+ * resurrect and stays drowned (a limit below).
+ *
+ * A held word is classified at the acquisition, in one place, by its
+ * generation {stamp, pid} - the waiters flag takes no part in it:
+ *  - own generation (our pid, our stamp): a thread of this process holds it.
+ *    It is neither probed nor reclaimed: the blocking acquisition waits for
+ *    the release, the try-lock answers MDBX_BUSY.
+ *  - a leftover (our pid, another stamp): an earlier process that had our pid
+ *    died holding the word. The live processes have unique pids (a system
+ *    requirement, see README.md) and one stamp each, and an environment holds
+ *    its liveness byte from its open to its close; so while this process is
+ *    alive no other process can have the pid, and no environment of this
+ *    process can have written that stamp: the holder is dead, proven. It is
+ *    reclaimed at once by CAS, with no liveness probe.
+ *  - a foreign holder (another pid): the kernel is asked whether the process
+ *    is alive (see the liveness byte below), and the word is stolen by CAS
+ *    only after TWO probes of the same generation, at least the base interval
+ *    apart, both answered "free". A holder that is already dead at the first
+ *    observation is thus reclaimed within two base intervals; one that dies
+ *    later is noticed at its next scheduled probe, within 640 ms and the base
+ *    interval.
+ *
+ * Every steal CASes the exact value that was observed before its evidence
+ * was gathered: a failed CAS means another party has changed the word, which
+ * is then re-read and classified again. The acquisition of a stolen word ends
+ * with the EOWNERDEAD outcome and runs the dead-owner recovery shared with the
+ * SYSV flavor (lck_ipclock_ownerdead_recover): the stale reader slots are
+ * reclaimed, and the env is flagged hosed when the dead thread was one of
+ * ours. Every release that finds the waiters flag, and every steal and heal,
+ * wakes all the waiters of the word: a wake-one could pick a waiter that is
+ * about to answer MDBX_BUSY (a try-lock) and leave a blocked one asleep until
+ * its next timeout.
+ *
+ * The robust behavior rests on the process-liveness byte of the lck-file,
+ * not on any process-status syscall:
+ *  - a process with an opened environment holds the one-byte F_WRLCK of the
+ *    lck-file at its own pid's offset (lck_livepid_set): the byte is taken
+ *    by lck_init() at the open for every opener of every flavor, released at
+ *    the close (rthc_drown) and dropped by the kernel at the process's death.
+ *  - the liveness probe is one F_GETLK at that byte (lck_livepid_check): a
+ *    conflict means the owner is alive and working with the DB right now, no
+ *    conflict confirms the death. The byte's meaning is "this pid has the DB
+ *    open" (INV-S9-3): a live process that re-used the dead owner's pid reads
+ *    alive, and this false liveness is the safe answer - the contenders wait.
+ *  - the acquisition never probes its own pid: the probe of a process's own
+ *    byte carries no information - on darwin it always answers "free" through
+ *    the environment's own descriptor, whatever the process holds: a lock of
+ *    the per-descriptor kind (the default of every darwin target whose SDK
+ *    has them, macOS 11 and later) does not conflict with its own descriptor,
+ *    and a classic record lock does not conflict with its own process
+ *    (measured for the former). No platform is relied upon to answer
+ *    otherwise. The only word naming our pid is classified by the stamp,
+ *    above.
+ *  - an error of the probe is "unknown" and never a death: it is logged and
+ *    counted, and three consecutive errors end the acquisition with the
+ *    recoverable MDBX_BUSY - which a blocking acquisition hands to a read
+ *    transaction as well, through the reader-table lock.
+ *  - the death of a single thread inside a live process is not detected (the
+ *    word knows processes, not threads) - the same limitation as the SYSV
+ *    flavor. The wait primitive brings no priority inheritance either.
+ *
+ * The leftovers of a crash are also healed at the open of the process that
+ * re-used the dead owner's pid (lck_init_flavor): from that open on the
+ * pid's byte is held, and without the heal every foreign contender would
+ * read the leftover as a live holder for as long as that process keeps the
+ * DB open. The evidence of the death is the stamp of the leftover, not the
+ * heal's single probe of the own pid: that probe only refuses the heal when
+ * another process holds the pid's byte (a PID namespace). A leftover is
+ * freed by a CAS of the value read before the probe; when a waiter of
+ * another process, the first one on that leftover, raised its flag on it in
+ * between, the failed CAS is followed by a round with the word as it is read
+ * then. The flag changes no stamp, and a heal that gave up there would
+ * leave that waiter asleep behind a dead holder for as long as the opener
+ * keeps the DB open.
+ *
+ * The probes are scheduled by the time the word has been holding its current
+ * generation: the first probe runs at the first observation of the
+ * generation, the following ones at the doubling intervals from 10 ms up to
+ * 640 ms. The schedule does not depend on how the waits end (a signal
+ * interrupts a wait with EINTR, which re-enters without resetting it), nor on
+ * the waiters flag: a waiter that raises it does not restart the evidence.
+ *
+ * The try-lock (MDBX_TXN_TRY and the rest of the dont_wait callers) never
+ * waits behind a live holder: it answers MDBX_BUSY right after its probe. It
+ * spends at most two probes, and it sleeps only between them - at most the
+ * base interval, and only after the first probe answered "free" - so a
+ * crashed writer is reclaimed through a MDBX_TXN_TRY loop as well (the
+ * recoverable-flavor criterion of
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/328). A try-lock
+ * against a crashed holder pauses for that one interval, up to 10 ms.
+ *
+ * The errors of the wait itself are of two kinds. A signal, a timeout and a
+ * spurious return of the wait are no error: the word is re-read and the wait
+ * retried, and the count of the failures starts anew. A failing wait is
+ * logged and counted - across the changes of the word's generation - and three
+ * failing waits in a row, of either kind, end the acquisition, the kind of
+ * the third one deciding: the recoverable MDBX_BUSY when that one is a
+ * low-memory early return of the primitive (ENOMEM, EFAULT), otherwise the
+ * error itself through the common failure funnel - for anything else, EINVAL
+ * first of all, is a broken primitive, and the funnel hoses the env as for
+ * the other flavors. The try-lock answers MDBX_BUSY at its first failing
+ * wait. No failure spins.
+ *
+ * The waiters flag saves the wake syscall on an uncontended release, and it
+ * is the flag of ONE location: what decides a wake is read by the operation
+ * that releases the lock. Two atomic objects give no such reading: C11
+ * orders a store of one atomic object and a load of another only when both
+ * are sequentially consistent (a release and an acquire order only through
+ * a load of the value that the store wrote), and the atomics layer has no
+ * sequentially consistent load to offer - so a counter next to the word
+ * would leave the handshake to chance. The handshake on the word itself:
+ *  - a waiter raises the flag by a CAS of the word, from the value it has
+ *    just read and classified, before its first wait on that generation. The
+ *    CAS succeeds only on the word of the generation it observed: when it
+ *    fails, the word has changed - released, or taken over - or another
+ *    waiter has raised the flag first, and the loop re-reads the word before
+ *    any sleep. A flag found raised is read with a word of the generation
+ *    observed, and it was raised in that word before that read in the order
+ *    of the word's modifications: the same evidence as the own CAS.
+ *  - the release is a CAS of the whole word to the free value. In the common
+ *    case the expected value is the own generation with no flag in it; when
+ *    that CAS fails - the word carries a waiter's flag, or is no longer the
+ *    own one - a cold helper takes the word as it has just read it, the
+ *    exact value as the expected one. Either way a read-modify-write reads
+ *    the last value written before its own write in the modification order
+ *    of the word, and a generation's word takes the flag once and keeps it
+ *    until the generation changes: so the release sees every flag raised or
+ *    found before it in that order, and wakes the waiters; a waiter that
+ *    comes after it finds another value and does not sleep on the released
+ *    word.
+ *  - the kernel re-checks the word's value when a waiter enters its wait: a
+ *    waiter whose word changed after its CAS and before that entry does not
+ *    sleep either.
+ * The flag is not counted down. A waiter that leaves without a wake (a
+ * try-lock that slept to confirm an apparent death and then answered
+ * MDBX_BUSY, a waiter that died) leaves it raised, which costs the next
+ * release of that word one wake syscall with nobody asleep - and no more,
+ * for the release clears the flag with the word.
+ *
+ * Cost on the hot path (AGENTS.md, section 8.4): the uncontended acquisition
+ * is one load and one CAS, the release is one CAS, neither is a syscall, and
+ * both also read the stamp of the process - a line that is only read; the
+ * first waiter of a generation adds one CAS, the following ones none, and a
+ * word with a waiter's flag in it, or no longer the own one, takes the
+ * release to a cold helper (one load and one CAS more there). The waiters
+ * state is a flag of the word, not a counter beside it: a counter would cost
+ * every release a load and every wait two read-modify-writes, besides
+ * leaving the handshake to two objects. The size of the lock enters the
+ * format signature of the lock file, so a lock file made by another layout
+ * of the flavor is refused with MDBX_VERSION_MISMATCH for as long as a
+ * process of that build keeps the database open, and is re-initialized by
+ * the first exclusive open (the flavor is unreleased: no format in use
+ * moves). A contended acquisition is one wait syscall per interval plus one
+ * probe syscall per expiry of the schedule, the first observation of every
+ * generation included, on top of the wake that reaches it; a try-lock
+ * against a live foreign holder is one probe.
+ * The nonce costs one read of the random device per process, and per forked
+ * child that opens an environment, plus one relaxed load at every
+ * environment creation.
+ *
+ * Documented limits:
+ *  - the same pid in two PID namespaces, and two copies of the library in one
+ *    process, are out of contract: there a live holder's word has the shape
+ *    of a leftover and is taken over at once.
+ *  - an environment that fork() drowned is out of contract until the child
+ *    resurrects it (mdbx_env_resurrect_after_fork(), the documented way) or
+ *    closes it: the drowning clears its pid and points the environment at its
+ *    process-local stub (rthc_afterfork), so its generation names no live
+ *    process, and a word taken on the stub is no lock of the database. The
+ *    close reaches the stub with an unlock only, and until the child's mint
+ *    the generation is 0, the free value: the unlock of a free stub word
+ *    changes nothing and succeeds (an acquisition there, out of contract,
+ *    would likewise succeed without locking anything). A word that is not
+ *    the own generation - the stub's after the mint, or one that a thread of
+ *    the parent left taken - is refused, and swallowed as the unlock of a
+ *    forked child (lck_ipclock_unlock_finish).
+ *  - the robust behavior rests on the per-descriptor record locks: a
+ *    descriptor's close drops the locks of that descriptor alone, so the
+ *    byte of a live environment lives as long as the environment. The classic
+ *    per-process locks do not carry it: there a close of any descriptor of
+ *    the lock file drops every lock the process holds on it, and a live
+ *    process without its byte reads as dead - its reader slots are reclaimed
+ *    and its lock words are taken over after two "free" probes. Every close
+ *    of that kind needs two environments of one process for the same
+ *    database. They coexist under MDBX_DBG_LEGACY_MULTIOPEN (the flag, set
+ *    before the first lock call, selects the classic locks too), and without
+ *    the flag they coexist for a moment when two threads open the same
+ *    database for the first time concurrently: the neighbors-check that
+ *    precedes the open of the lock file passes an environment whose
+ *    descriptor is not published yet (rthc_neighbor_check), and the refusal
+ *    comes only after the lock file was opened: from lck_seize() where the
+ *    locks of two descriptors of one process conflict (the per-descriptor
+ *    ones do), otherwise from lck_setup_locked() once the file is seized -
+ *    to the thread that meets the other one there, one of the two or both.
+ *    With the classic locks the close of a refused open runs the restore of
+ *    the first path below:
+ *     - the close of a sibling's descriptor in lck_destroy() takes the byte
+ *       back at once, before the operational byte whose restore may wait; so
+ *       only a preemption of the restoring thread between those two syscalls
+ *       longer than the base interval lets the two probes through. When a
+ *       close fails, or the liveness restore itself does, the byte is not
+ *       taken back: the sibling is only flagged as failed;
+ *     - the same restore takes the sibling as it stands. One that has seized
+ *       the database exclusively and is still inside its open - the usual
+ *       way of a first open, which ends with a downgrade - gets the
+ *       cooperative locks back: the lock byte shared, the data file's lock
+ *       reduced to its process byte. It then initializes the lock region as
+ *       the only process while holding less than the exclusive locks, and
+ *       another process can open the database in that time;
+ *     - the failure branch of osal_fileid_by_fd() in lck_setup() closes the
+ *       fresh descriptor and takes the sibling's bytes back by the same
+ *       lck_sibling_restore() - as does the close of the lck descriptor that
+ *       mdbx_env_delete() opens (both through the shared
+ *       lck_closefile_restoring_sibling() helper), since the fix of
+ *       https://github.com/Mithril-mine/libmdbx-devel/issues/692.
+ *    The classic locks are in effect without the flag as well - in a build
+ *    that turns the per-descriptor ones off (MDBX_USE_OFDLOCKS=0,
+ *    MDBX_SAFE4QEMU), and by the run-time fallback of lck_op() where a file
+ *    system has none - so the concurrent first open reaches these paths
+ *    there. A duplicate open that starts later is refused before
+ *    the lock file is opened, and an environment is closed while it is still
+ *    registered. The evidence of a takeover is tied to the generation of the
+ *    word, the same at every acquisition of one process, so the two probes
+ *    may be answered in two such windows of one held word.
+ *    https://github.com/Mithril-mine/libmdbx-devel/issues/692 carries the
+ *    family, which belongs to the common lck code and to the stale-reader
+ *    cleanup of every POSIX flavor as well, and the structural cure.
+ */
+
+#if MDBX_LOCKING == MDBX_LOCKING_FUTEX
+
+#if !MDBX_64BIT_CAS
+#error "The FUTEX locking flavor requires the 64-bit CAS of the target"
+#endif /* !MDBX_64BIT_CAS */
+
+/* EOWNERDEAD is what the flavor's own successful steal returns, and what the
+ * common recovery funnel (osal_ipclock_failed) keys on, as the robust mutexes
+ * of the POSIX-2008 flavor do. Darwin's <sys/errno.h> defines the code as well
+ * (105, at the Darwin C level of 200809L and later), and no other path yields
+ * it here: the wait primitive reports the errors of its own contract, and the
+ * errors of the liveness probe are counted by the acquisition. The fallback
+ * serves a stricter mode without the code, as in src/lck-posix.c. */
+#ifndef EOWNERDEAD
+#define EOWNERDEAD MDBX_RESULT_TRUE
+#endif /* EOWNERDEAD */
+
+/* The layout of the lock word (LCK_FUTEX_WAITERS_FLAG, LCK_FUTEX_STAMP_MASK)
+ * is that of its type, src/layout-lck.h. The flag is raised in the word of
+ * the generation that is waited for, and cleared by every write of the word
+ * that changes the generation: the release and the heal, which make the word
+ * free, and a takeover, which writes the generation of the taker. */
+
+/* The base interval, in 16.16 seconds for osal_16dot16_to_monotime(): the
+ * liveness-probe schedule starts from it and doubles up to the cap below,
+ * and the try-lock's confirmation sleep is bounded by it. */
+#define LCK_FUTEX_PROBE_BASE_16DOT16 UINT32_C(655) /* ~10 ms */
+
+/* The schedule's interval doubles per "held" probe of an unchanged
+ * generation, up to this many doublings (about 10 ms * 2^6 = 639.65 ms: the
+ * base is 655 units of 16.16 seconds): a long-held lock costs a waiter a
+ * couple of syscalls per interval, while a freshly-changed word is probed
+ * promptly. The interval also bounds every single wait, so a waiter
+ * re-reads the word at least that often. */
+#define LCK_FUTEX_BACKOFF_MAX_LN2 6
+
+/* The limits of the consecutive probe/wait failures: an error is never taken
+ * for the owner's death (INV-S9-3), but it is neither silent nor endless -
+ * the waiter gives up instead of spinning forever beside a broken lock
+ * infrastructure. */
+#define LCK_FUTEX_PROBE_ERRORS_MAX 3u
+#define LCK_FUTEX_WAIT_ERRORS_MAX 3u
+
+/* The stamp half of the generation: the process' random nonce. It is 0 until
+ * the first environment of the process is created, and again in a forked
+ * child, which mints a nonce of its own at its next environment creation, or
+ * at its next open of a lock file; it never changes otherwise. */
+static mdbx_atomic_uint32_t lck_futex_stamp;
+
+__cold static void lck_futex_stamp_mint(const MDBX_env *env) {
+  /* Minted already - the common case at every later environment of the
+   * process: one relaxed load, and the random source is not asked again. */
+  if (likely(atomic_load32(&lck_futex_stamp, mo_Relaxed) != 0))
+    return;
+  uint32_t mine = (uint32_t)osal_guid(env).x & LCK_FUTEX_STAMP_MASK;
+  if (unlikely(!mine))
+    mine = 1 /* 0 is the "not minted" mark: the mint never yields it */;
+  /* The CAS makes the mint race-free: when several threads create the first
+   * environments concurrently, one nonce wins and the others adopt it, so
+   * every thread agrees on the stamp before any word exists. */
+  (void)atomic_cas32(&lck_futex_stamp, 0, mine);
+}
+
+void lck_futex_afterfork(void) {
+  /* The child takes a stamp of its own: an inherited one would make a word
+   * left by an ancestor read as the child's own generation, once the kernel
+   * re-uses the dead holder's pid for a descendant of the same tree. No
+   * shared word can be written before the new stamp exists - the inherited
+   * environments are stubbed (rthc_afterfork), and a new environment mints
+   * at its creation or at lck_init_flavor(). The child is single-threaded
+   * here: a plain store. */
+  atomic_store32(&lck_futex_stamp, 0, mo_Relaxed);
+}
+
+/* The generation of this process' environments: {stamp31 << 32 | pid32}, the
+ * waiters flag clear. */
+static inline uint64_t lck_futex_generation(const MDBX_env *env) {
+  return ((uint64_t)atomic_load32(&lck_futex_stamp, mo_Relaxed) << 32) | (uint32_t)env->pid;
+}
+
+/* The generation of a word of a lock: the word with the waiters flag cleared. */
+static inline uint64_t lck_futex_word_generation(const uint64_t word) { return word & ~LCK_FUTEX_WAITERS_FLAG; }
+
+/* Whether the lock words of the env are shared between the processes (the
+ * mapping of the lck-file) or are the process-local stub (a lck-less
+ * environment, a drowned one of a forked child): the wait and the wake of
+ * one address must use the same mode. */
+static inline bool lck_futex_shared(const MDBX_env *env) { return env->lck == env->lck_mmap.lck; }
+
+/* Whether the word is a leftover of a dead predecessor: it names our pid,
+ * but with another stamp (the waiters flag is no stamp). The free word names
+ * no pid - the pid of a live environment is never 0. */
+static inline bool lck_futex_is_leftover(const uint64_t word, const uint64_t my) {
+  return lck_futex_word_generation(word) != my && (uint32_t)word == (uint32_t)my;
+}
+
+/* The 16.16-seconds intervals of osal_monotime() in nanoseconds, for the
+ * timeouts of the waits. */
+static inline uint64_t lck_futex_16dot16_to_ns(const uint32_t seconds_16dot16) {
+  return ((uint64_t)seconds_16dot16 * 1000000000u) >> 16;
+}
+
+/* The contended acquisition: everything but the uncontended CAS. */
+__cold static int lck_futex_acquire(MDBX_env *env, osal_ipclock_t *ipc, const uint64_t my, const bool dont_wait) {
+  /* The 64-bit owner word is the wait-on-address argument: offset 0 (the
+   * word the testing API reads from a lock object), naturally aligned. */
+  STATIC_ASSERT(sizeof(osal_ipclock_t) == sizeof(mdbx_atomic_uint64_t));
+  STATIC_ASSERT(offsetof(osal_ipclock_t, owner) == 0);
+  const bool shared = lck_futex_shared(env);
+  /* The probe schedule belongs to one generation: any change of it restarts
+   * the schedule, the waiters flag does not, and the own generation is never
+   * probed (see below). */
+  uint64_t probe_generation = 0 /* the generation the schedule belongs to */;
+  uint64_t probe_at = 0 /* the monotonic deadline of the next liveness probe; 0 = due now */;
+  unsigned backoff = 0 /* the schedule's interval, as a power-of-two multiplier of the base */;
+  unsigned free_probes = 0 /* the consecutive "free" answers for the current generation */;
+  unsigned probe_errors = 0, wait_errors = 0;
+  /* The try-lock's evidence budget: two probes, and sleeps only between them,
+   * for at most the base interval in total - so a dead writer is reclaimed
+   * within the call, while a live holder costs it one probe (see the file
+   * header). */
+  unsigned probes_left = dont_wait ? 2u : 0u;
+
+  for (;;) {
+    const uint64_t owner = atomic_load64(&ipc->owner, mo_Relaxed);
+    if (likely(owner == 0)) {
+      /* The free word is taken by a pure CAS: whoever takes it holds its
+       * liveness byte since the env's open (lck_init), so the invariant
+       * "the word names a generation whose process' byte is held" is already
+       * established (see the file header). */
+      if (likely(atomic_cas64(&ipc->owner, 0, my)))
+        return MDBX_SUCCESS;
+      if (dont_wait)
+        return MDBX_BUSY /* somebody has taken the free word first: contended */;
+      continue /* the word has been changed concurrently: reload it */;
+    }
+
+    /* Any change of the generation restarts the probe schedule: the new one
+     * is probed at its first observation, and the evidence gathered for the
+     * old one is dropped. The failures of the wait primitive are not
+     * evidence about a generation: they are counted across the changes, or a
+     * failing wait beside a churning word would spin unreported. */
+    const uint64_t generation = lck_futex_word_generation(owner);
+    if (unlikely(generation != probe_generation)) {
+      probe_generation = generation;
+      probe_at = 0;
+      backoff = 0;
+      free_probes = 0;
+      probe_errors = 0;
+    }
+
+    if (unlikely((uint32_t)owner == (uint32_t)my)) {
+      if (generation != my) {
+        /* A leftover of a dead predecessor: reclaimed at once, with no
+         * liveness probe (see the file header), the way the steals are. The
+         * dead owner's recovery runs via lck_ipclock_lock_finish(). */
+        if (likely(atomic_cas64(&ipc->owner, owner, my))) {
+          osal_futex_wake_all(&ipc->owner, shared) /* the waiters of the old value re-read the word */;
+          return EOWNERDEAD;
+        }
+        if (dont_wait)
+          return MDBX_BUSY /* contended: the word has been changed concurrently */;
+        continue;
+      }
+      /* The own generation: a thread of this process holds the word, and it
+       * will store it away itself. It is neither probed nor reclaimed; the
+       * release-wake ends the wait, the interval only bounds it. */
+      if (dont_wait)
+        return MDBX_BUSY;
+      backoff = LCK_FUTEX_BACKOFF_MAX_LN2;
+    } else if (osal_monotime() >= probe_at) {
+      /* A foreign holder, and the liveness probe is due. The schedule runs by
+       * the time the word has been holding its generation: any wait outcome (a
+       * wake, an EINTR, a spurious return) re-enters without moving the
+       * deadline. */
+      if (dont_wait) {
+        if (probes_left == 0)
+          return MDBX_BUSY /* the evidence budget is spent: the honest answer, not a steal */;
+        probes_left -= 1;
+      }
+      /* The word names a foreign pid, which is never the caller's own one:
+       * the probe is meaningful (see the file header). The process-local
+       * stub is told by the word's location (lck_futex_shared): it is where
+       * env->lck points in an environment without a lock file, and in one
+       * that fork() drowned - rthc_afterfork() unmaps the lock file and
+       * points the environment at its stub. The stub has no byte to probe: a
+       * word of another pid there can only be inherited from the parent
+       * process at fork(), held by a thread that does not exist in the child
+       * - it is waited for as held, like an inherited mutex of the other
+       * flavors. */
+      int alive = shared ? lck_livepid_check(env, (uint32_t)owner) : MDBX_RESULT_TRUE;
+      /* A free answer restarts the schedule's interval from the base, so the
+       * confirmation is prompt; a held one leaves it as it is, and the next
+       * probe of the unchanged generation goes away after it. */
+      if (alive == MDBX_RESULT_FALSE)
+        backoff = 0;
+      probe_at = osal_monotime() + osal_16dot16_to_monotime(LCK_FUTEX_PROBE_BASE_16DOT16 << backoff);
+      if (alive == MDBX_RESULT_FALSE) {
+        probe_errors = 0;
+        if (++free_probes >= 2) {
+          /* The death is confirmed by two free probes of the same
+           * generation, a base interval apart at least: steal. */
+          if (likely(atomic_cas64(&ipc->owner, owner, my))) {
+            osal_futex_wake_all(&ipc->owner, shared) /* the waiters of the old value re-read the word */;
+            return EOWNERDEAD /* acquired, but the previous owner died holding it */;
+          }
+          if (dont_wait)
+            return MDBX_BUSY /* contended: the word has been changed concurrently */;
+          continue;
+        }
+      } else {
+        free_probes = 0;
+        if (alive == MDBX_RESULT_TRUE) {
+          /* A held answer ends the streak of the probe errors below; an
+           * error does not, or the bound of that streak were never reached. */
+          probe_errors = 0;
+          if (backoff < LCK_FUTEX_BACKOFF_MAX_LN2)
+            backoff += 1 /* alive: the next probe of the unchanged generation goes away with the doubled interval */;
+        } else {
+          /* An error of the probe is "unknown" and is never a confirmation
+           * of the death (INV-S9-3), but it is neither silent nor endless:
+           * log it, count the consecutive failures and give up with the
+           * recoverable MDBX_BUSY when the probe infrastructure stays
+           * broken. */
+          if (++probe_errors >= LCK_FUTEX_PROBE_ERRORS_MAX) {
+            ERROR("ipclock probe of pid %u failed %u times: %d", (uint32_t)owner, probe_errors, alive);
+            return MDBX_BUSY /* recoverable: the env is not hosed */;
+          }
+          ERROR("ipclock probe of pid %u failed (%d), attempt %u of %u", (uint32_t)owner, alive, probe_errors,
+                LCK_FUTEX_PROBE_ERRORS_MAX);
+        }
+      }
+      /* The try-lock goes on only to confirm the first free answer, while a
+       * probe is left for the confirmation; a held or unknown one is its
+       * prompt MDBX_BUSY, with no sleep. */
+      if (dont_wait && (free_probes != 1 || probes_left == 0))
+        return MDBX_BUSY;
+    }
+
+    /* The word is (believed) held - by a thread of this process, or by a
+     * foreign process - so sleep until the release-wake, the next probe
+     * deadline or the end of the interval, whichever comes first. */
+    uint64_t wait_ns = lck_futex_16dot16_to_ns(LCK_FUTEX_PROBE_BASE_16DOT16 << backoff);
+    if (probe_at) {
+      /* The sleep lasts until the schedule's deadline: after an early wake
+       * the remaining time is shorter than the whole interval. One unit of
+       * the 16.16 conversion is added, for both conversions below truncate:
+       * without it the wait would end a hair before the deadline, and a
+       * remainder below one unit would turn into a zero timeout, which the
+       * primitive refuses with EINVAL (Apple's <os/os_sync_wait_on_address.h>)
+       * - a failure of the wait, not a sleep. So the wait ends at the deadline
+       * or a hair after it. */
+      const uint64_t now = osal_monotime();
+      if (now < probe_at)
+        wait_ns = lck_futex_16dot16_to_ns(osal_monotime_to_16dot16(probe_at - now) + 1);
+    }
+    /* The waiters flag is raised in the word before the sleep (see the file
+     * header): a CAS of the value read above, which does not carry the flag
+     * yet. The CAS fails when the word has changed meanwhile - released, or
+     * taken over - or when another waiter raised the flag first: the loop
+     * then goes round without a sleep and reads the word again, the schedule
+     * unmoved. A flag found raised belongs to the word of the generation
+     * observed - the release and every takeover write the word without it -
+     * and is the same evidence as a CAS of our own. */
+    uint64_t waited = owner;
+    if (!(owner & LCK_FUTEX_WAITERS_FLAG)) {
+      waited |= LCK_FUTEX_WAITERS_FLAG;
+      if (!atomic_cas64(&ipc->owner, owner, waited))
+        continue /* the word has changed: re-read it, no sleep */;
+    }
+    int wrc = osal_futex_wait(&ipc->owner.weak, waited, wait_ns, shared);
+    if (likely(wrc == MDBX_SUCCESS || wrc == ETIMEDOUT || wrc == EINTR)) {
+      /* The wait is over - woken, timed out, interrupted by a signal, or
+       * spurious - and the loop re-reads the word: a signal must not make the
+       * environment fatal, and it must not move the probe schedule. */
+      wait_errors = 0;
+      continue;
+    }
+    /* An early return of the primitive. ENOMEM and EFAULT are documented as
+     * transient under low memory, to be retried once the word is re-read
+     * (Apple's <os/os_sync_wait_on_address.h>); anything else, EINVAL first
+     * of all, is a broken primitive. Both are counted in one streak, for
+     * neither may spin: three failing waits in a row end the acquisition,
+     * and the kind of the third one decides - with the recoverable MDBX_BUSY
+     * for a transient one (the env is not hosed, the next attempt retries),
+     * with the error itself through the common failure funnel for a broken
+     * one. A yield between the attempts gives the other threads of the host
+     * time to let go of memory. */
+    if (++wait_errors >= LCK_FUTEX_WAIT_ERRORS_MAX) {
+      const bool transient = (wrc == ENOMEM || wrc == EFAULT);
+      ERROR("ipclock wait failed %u times: %d%s", wait_errors, wrc, transient ? " (recoverable)" : "");
+      return transient ? MDBX_BUSY : wrc;
+    }
+    ERROR("ipclock wait failed (%d), attempt %u of %u", wrc, wait_errors, LCK_FUTEX_WAIT_ERRORS_MAX);
+    /* The try-lock's confirmation sleep is broken: the honest answer, the
+     * next attempt retries. */
+    if (dont_wait)
+      return MDBX_BUSY;
+    osal_yield();
+  }
+}
+
+int osal_ipclock_lock(MDBX_env *env, osal_ipclock_t *ipc, const bool dont_wait) {
+  const uint64_t my = lck_futex_generation(env);
+  if (likely(atomic_load64(&ipc->owner, mo_Relaxed) == 0) && likely(atomic_cas64(&ipc->owner, 0, my)))
+    return lck_ipclock_lock_finish(env, ipc, MDBX_SUCCESS);
+  return lck_ipclock_lock_finish(env, ipc, lck_futex_acquire(env, ipc, my, dont_wait));
+}
+
+/* The release of a word that is not the plain own generation: one with a
+ * waiter's flag in it, or one that is no longer the own at all. The CAS is of
+ * exactly the value just read - with or without the waiters flag - and never
+ * a store: a word that is not ours is left as it is, and the failure is
+ * reported (the callers panic) - a word stolen from a live holder is a
+ * broken invariant, to be noticed rather than released once more. The flag
+ * of the value the CAS replaces is all the release needs to know of the
+ * waiters (see the file header). */
+__cold static bool lck_futex_release_flagged(MDBX_env *env, osal_ipclock_t *ipc, const uint64_t my) {
+  for (;;) {
+    const uint64_t word = atomic_load64(&ipc->owner, mo_Relaxed);
+    if (unlikely(lck_futex_word_generation(word) != my))
+      return false /* not the owner: a bug, or a forked child's env, or the word was taken from us */;
+    if (likely(atomic_cas64(&ipc->owner, word, 0))) {
+      if (unlikely(word & LCK_FUTEX_WAITERS_FLAG))
+        osal_futex_wake_all(&ipc->owner, lck_futex_shared(env));
+      return true;
+    }
+    /* The word has changed under the read: a waiter raised the flag of this
+     * generation (once - it is read with the flag now), or the word is no
+     * longer ours (the next round answers). */
+  }
+}
+
+/* Releases the word if it is the one this process holds, and wakes its
+ * waiters when the flag says there are any.
+ * Returns true when the word was ours and is free now. */
+static bool lck_futex_release(MDBX_env *env, osal_ipclock_t *ipc) {
+  const uint64_t my = lck_futex_generation(env);
+  /* The common release: the word is the own generation with no waiter's flag
+   * in it, and one CAS on the one location frees it (see the file header).
+   * A waiter that raises the flag after this CAS finds the word free and
+   * does not sleep; a waiter that raised it before makes the CAS fail, and
+   * so does a word that is no longer ours - both go to the helper above.
+   * The process-liveness byte is NOT released here (an unlock releases the
+   * word only): it is held from the env's open to the close or the
+   * process's death and serves the liveness probes of the other processes. */
+  if (likely(atomic_cas64(&ipc->owner, my, 0)))
+    return true;
+  return lck_futex_release_flagged(env, ipc, my);
+}
+
+int osal_ipclock_unlock(MDBX_env *env, osal_ipclock_t *ipc) {
+  return lck_ipclock_unlock_finish(env, lck_futex_release(env, ipc) ? MDBX_SUCCESS : EPERM);
+}
+
+__cold int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const int err) {
+  if (likely(err == EOWNERDEAD)) {
+    /* We own the word (reclaimed from the dead owner): clean up after it. */
+    const int rc = lck_ipclock_ownerdead_recover(env, ipc);
+    /* The recovery failed: the word must not stay with us, or the next
+     * acquirer waits for a holder that has none. It is released the way the
+     * POSIX-2008 arm unlocks on a failed pthread_mutex_consistent(). */
+    if (unlikely(MDBX_IS_ERROR(rc)))
+      (void)lck_futex_release(env, ipc);
+    return rc;
+  }
+  ERROR("mutex (un)lock failed, %s", mdbx_strerror(err));
+  env->flags |= ENV_FATAL_ERROR;
+  return err;
+}
+
+/* Frees the lock word while it is a leftover of this pid, and wakes its
+ * waiters. The first round CASes `observed`, the value read before the
+ * liveness probe, as every other site of the flavor CASes the exact value it
+ * observed before its evidence (see the file header). A failed CAS means the
+ * word has changed meanwhile - a waiter of another process raised its flag
+ * on the leftover, between the read and the CAS - and the next round takes
+ * the word as it is read then: the flag changes no stamp, and the stamp is
+ * the evidence of the death, so no new probe is needed. At most two rounds
+ * fail: the flag can be raised on a generation once, and no live process
+ * writes the generation of a leftover, so a later failure is a takeover,
+ * which the next round finds as another generation. `name` is the word's
+ * name in the log. */
+__cold static void lck_futex_heal_word(mdbx_atomic_uint64_t *word, uint64_t observed, const uint64_t my,
+                                       const char *name) {
+  for (;;) {
+    if (unlikely(!lck_futex_is_leftover(observed, my)))
+      return;
+    if (likely(atomic_cas64(word, observed, 0))) {
+      NOTICE("ipclock: healed the leftover %s word %u.%u of a dead predecessor", name,
+             (uint32_t)(lck_futex_word_generation(observed) >> 32), (uint32_t)observed);
+      osal_futex_wake_all(word, true) /* the waiters of the old value re-read the word */;
+      return;
+    }
+    observed = atomic_load64(word, mo_Relaxed);
+  }
+}
+
+/* The liveness probe of the heal: answers whether the process of the pid has
+ * the database open, as lck_livepid_check() does. The heal takes it for an
+ * argument, so that the testing API's entry point (lck_heal_raced_by_waiter()
+ * below) can act between the heal's read of the lock words and their
+ * release. */
+typedef int (*lck_futex_liveness_probe)(MDBX_env *env, uint32_t pid);
+
+/* Heals the leftovers of a crash that name this process' pid: frees the lock
+ * words a dead predecessor left, as lck_init_flavor() does at the open. A
+ * leftover is freed while it still names the pid with another stamp, whatever
+ * a waiter raised on it meanwhile. File-local: its testing-API round after a
+ * failed CAS is forced through lck_heal_raced_by_waiter() below, in no other
+ * way - a waiter must raise its flag on the leftover between the heal's read
+ * and its release. */
+__cold static void lck_futex_heal_leftovers(MDBX_env *env, lck_futex_liveness_probe probe) {
+  lck_t *const lck = env->lck_mmap.lck;
+  const uint64_t my = lck_futex_generation(env);
+  /* Both words are read before anything is probed or written. */
+  const uint64_t wrt = atomic_load64(&lck->wrt_lock.owner, mo_Relaxed);
+  const uint64_t rdt = atomic_load64(&lck->rdt_lock.owner, mo_Relaxed);
+  const bool wrt_leftover = lck_futex_is_leftover(wrt, my);
+  const bool rdt_leftover = lck_futex_is_leftover(rdt, my);
+  if (!(wrt_leftover || rdt_leftover))
+    return;
+  /* The words name our pid with a foreign stamp, which no live environment
+   * of this process can hold (one stamp per process). The probe of this
+   * pid's liveness byte guards the one out-of-contract case - another live
+   * process with the same pid (a PID namespace): its byte reads "held", and
+   * the words stay in place, as they do on a probe error - the safe
+   * direction (INV-S9-3); this process reclaims the leftovers of its own
+   * pid at its own acquisitions anyway. For this process' own byte the
+   * answer carries no information: a process does not see its own record
+   * locks in F_GETLK, and under the per-descriptor locks - where the byte a
+   * sibling environment holds would be reported through another descriptor -
+   * no sibling environment exists, for its seize refuses. Harmless here:
+   * the evidence of the death is the stamp, not the probe. */
+  const int alive = probe(env, (uint32_t)my);
+  if (alive != MDBX_RESULT_FALSE) {
+    ERROR("ipclock: a leftover word names pid %u, but its liveness probe answered %d - left in place", (uint32_t)my,
+          alive);
+    return;
+  }
+  /* Each word is freed as it was read above or, when a waiter raised its
+   * flag on it since, as it is read then (see the helper). */
+  if (wrt_leftover)
+    lck_futex_heal_word(&lck->wrt_lock.owner, wrt, my, "wlock");
+  if (rdt_leftover)
+    lck_futex_heal_word(&lck->rdt_lock.owner, rdt, my, "rlock");
+}
+
+__cold int lck_init_flavor(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
+  (void)inprocess_neighbor;
+  (void)global_uniqueness_flag;
+  /* The words need no shared initialization: at the exclusive (re)init the
+   * whole lck region has just been zeroed by lck_setup_locked(), and the zero
+   * word is the unlocked state. The stamp of a process is minted at the
+   * creation of its first environment and is only absent again in a forked
+   * child (lck_futex_afterfork), whose first environment creation, or first
+   * open of a lock file, mints it before any word of the child can exist. */
+  lck_futex_stamp_mint(env);
+  /* The process-liveness byte is taken by the common lck_init() afterwards.
+   * What remains is the heal of the crash leftovers that name this opener's
+   * pid. It is skipped neither when the open was exclusive
+   * (the words are zero then: nothing to heal) nor when the process already
+   * has a sibling env for this DB: the sibling's threads hold the words of
+   * the process' own generation, which the heal never touches, and two
+   * concurrent first opens would otherwise both skip the heal, each one
+   * seeing the other as its neighbor by the time of lck_setup_locked(). The
+   * acquisitions of this process reclaim the leftovers of its own pid
+   * regardless; the heal serves the foreign contenders, which from this open
+   * on read this pid as alive. */
+  lck_futex_heal_leftovers(env, lck_livepid_check);
+  return MDBX_SUCCESS;
+}
+
+int lck_ipclock_stubinit(MDBX_env *env, osal_ipclock_t *ipc) {
+  /* The lck-less stub's mutexes are driven by the same lock/unlock paths, so
+   * an old host without the wait-on-address support is rejected here, at the
+   * env creation, instead of failing later with ENOSYS from the depths of
+   * the first contended acquisition. */
+  if (unlikely(!osal_futex_usable())) {
+    ERROR("%s", "the futex (wait-on-address) locking is unavailable on this "
+                "host: the macOS 14.4 os_sync_wait_on_address is required");
+    return MDBX_ENOSYS;
+  }
+  /* The process stamp is minted at the creation of the first environment,
+   * before any word can exist; only a forked child takes another one
+   * (lck_futex_afterfork). */
+  lck_futex_stamp_mint(env);
+  atomic_store64(&ipc->owner, 0, mo_Relaxed);
+  return MDBX_SUCCESS;
+}
+
+int lck_ipclock_destroy(osal_ipclock_t *ipc) {
+  /* There is nothing to destruct in a word-based mutex: the shared region is
+   * drowned by lck_destroy() under the exclusive lock, and a leftover word of
+   * the lck-less stub is meaningless. */
+  atomic_store64(&ipc->owner, 0, mo_Relaxed);
+  return MDBX_SUCCESS;
+}
+
+#endif /* MDBX_LOCKING == MDBX_LOCKING_FUTEX */
+
+#endif /* !Windows LCK-implementation */
 
 #if !(defined(_WIN32) || defined(_WIN64) || defined(_WINDOWS))
 
@@ -32752,30 +36754,252 @@ void env_clear_incore_cache(const MDBX_env *const env) {
  */
 
 #if MDBX_USE_OFDLOCKS
-static int op_setlk, op_setlkw, op_getlk;
+/* The process's one-shot choice of the fcntl op-codes, packed into a single
+ * atomic word: 0 = "not chosen yet", otherwise the chosen triple with the
+ * codes in the byte slots [23:16] setlk, [15:8] setlkw, [7:0] getlk. One
+ * location carries the codes and the kind together, so the triple's
+ * consistency is structural: a reader takes them from one acquire-load, and
+ * both writers (the choice and the OFD-to-classic downgrade of lck_op())
+ * publish by a single CAS of the whole word. There is no transient state and
+ * nobody waits: an entrant that loses the publishing CAS, or one that a fork
+ * removed together with the copying of the process, leaves the word as the
+ * winner published it, or zero - and the next entrant then makes the choice
+ * itself. The statement is the lemma `LEM-LCK-FCNTL-KIND-ONE-SHOT` in
+ * docs/engineering/libmdbx-invariants.md, which cites this anchor. */
+/* @anchor: lck-fcntl-kind-one-shot */
+enum {
+  /* The op-codes' slots of the word. */
+  fcntl_ops_setlk_shift = 16,
+  fcntl_ops_setlkw_shift = 8,
+  fcntl_ops_getlk_shift = 0
+};
+
+/* Every code is non-zero and fits its byte's slot, so a published word is
+ * never zero (the "not chosen yet" value), and the setlk's codes of the two
+ * kinds are distinct - the kind's derivation below relies on both. */
+STATIC_ASSERT(MDBX_F_SETLK > 0 && MDBX_F_SETLK < 256);
+STATIC_ASSERT(MDBX_F_SETLKW > 0 && MDBX_F_SETLKW < 256);
+STATIC_ASSERT(MDBX_F_GETLK > 0 && MDBX_F_GETLK < 256);
+STATIC_ASSERT(MDBX_F_OFD_SETLK > 0 && MDBX_F_OFD_SETLK < 256);
+STATIC_ASSERT(MDBX_F_OFD_SETLKW > 0 && MDBX_F_OFD_SETLKW < 256);
+STATIC_ASSERT(MDBX_F_OFD_GETLK > 0 && MDBX_F_OFD_GETLK < 256);
+STATIC_ASSERT(MDBX_F_OFD_SETLK != MDBX_F_SETLK);
+
+/* The word's packed triples of the two kinds. */
+enum {
+  fcntl_ops_word_ofd =
+      (MDBX_F_OFD_SETLK << fcntl_ops_setlk_shift) | (MDBX_F_OFD_SETLKW << fcntl_ops_setlkw_shift) | MDBX_F_OFD_GETLK,
+  fcntl_ops_word_classic =
+      (MDBX_F_SETLK << fcntl_ops_setlk_shift) | (MDBX_F_SETLKW << fcntl_ops_setlkw_shift) | MDBX_F_GETLK
+};
+static mdbx_atomic_uint32_t fcntl_ops_word;
+
+/* The code of an op-codes' slot of a word's snapshot: the one implementation
+ * shared by the accessors below and by the downgrade of lck_op(). */
+static __always_inline int fcntl_ops_code(const uint32_t word, const unsigned shift) {
+  return (int)((word >> shift) & 0xff);
+}
+
+/* The readers' accessors: one acquire-load of the word, this operation's code
+ * out of it. On the leg without the per-descriptor locks these are the
+ * literals (there is nothing to choose), so the users' bodies stay shared. */
+static __always_inline int op_setlk(void) {
+  return fcntl_ops_code(atomic_load32(&fcntl_ops_word, mo_AcquireRelease), fcntl_ops_setlk_shift);
+}
+
+static __always_inline int op_setlkw(void) {
+  return fcntl_ops_code(atomic_load32(&fcntl_ops_word, mo_AcquireRelease), fcntl_ops_setlkw_shift);
+}
+
+static __always_inline int op_getlk(void) {
+  return fcntl_ops_code(atomic_load32(&fcntl_ops_word, mo_AcquireRelease), fcntl_ops_getlk_shift);
+}
+
+/* The command's classification by value, for the decisions of lck_op(): the
+ * call is decided by the code it was passed - the caller's single observation
+ * of the word - and lck_op() does not re-read the word, for a concurrent
+ * downgrade could flip it between the caller's accessor and the check and
+ * turn a decision false (a successful GETLK taken for a SETLK's success, an
+ * EINTR of a blocking SETLKW taken for a non-blocking one's). Both kinds'
+ * codes are accepted: a code captured before the downgrade keeps its
+ * command's meaning, the downgrade changes the kind alone. */
+#define cmd_getlk_p(cmd) ((cmd) == MDBX_F_OFD_GETLK || (cmd) == MDBX_F_GETLK)
+#define cmd_setlkw_p(cmd) ((cmd) == MDBX_F_OFD_SETLKW || (cmd) == MDBX_F_SETLKW)
+
+/* Whether the process runs on the classic (per-process) fcntl-locks, for which
+ * a close of any descriptor of a file drops all the locks the process holds on
+ * it: the kind is derived from the word's setlk code, which the choice at
+ * runtime by choice_fcntl() below has put there. The relaxed load is enough:
+ * the concurrent OFD-to-classic downgrade (the CAS of
+ * `@anchor:lck-op-ofd-downgrade`) can only turn a stale view into a
+ * pre-downgrade one - "not classic" against a word already classic, never
+ * the reverse - and every consumer either follows an acquire observation of
+ * the chosen word in its own thread, or needs no ordering for its answer.
+ * The consumers, each with its sufficiency:
+ *  - the op-code accessors (op_setlk(), op_setlkw(), op_getlk()) read the
+ *    word acquire-loaded at every lck_op() entry, and their callers reach
+ *    them after choice_fcntl_once() made the word non-zero (osal_lockfile(),
+ *    lck_seize(), the choice entries below), so a non-zero read is ordered
+ *    and a zero word is the unchosen base the sites already handle;
+ *  - lck_classic_locks() (`@anchor:lck-choice-entry-lck-classic-locks`)
+ *    makes the choice and acquire-loads before its read; its callers are the
+ *    three refusal gates of mdbx_env_deleteW() (src/api-env.c) - the
+ *    lck-identity stat gate, the window's re-check after the lck-file's
+ *    open, and the dxb gate
+ *    (`@anchor:env-delete-dxb-classic-sibling-refusal`) - each reading the
+ *    kind fresh at its own point of decision, no cached value in between: a
+ *    stale "not classic" at the first gate skips the pathname-keyed lookup
+ *    and leaves the lck identity unformed, and the second gate runs exactly
+ *    when that identity is still unset, re-reading the word after the
+ *    lck-file's open - so the deletion is refused all the same wherever the
+ *    lck-file exists (the whole-file lock is no guard under the classic
+ *    kind, the per-process locks never conflicting within a process), and
+ *    the dxb gate re-reads before its own search;
+ *  - lck_sibling_restore()
+ *    (`@anchor:lck-choice-entry-lck-sibling-restore`) makes the choice
+ *    before its read and returns early on "not classic" - under the
+ *    per-descriptor locks a close drops nothing of the sibling's locks;
+ *  - lck_classic_chosen() reads the same word with no choice made (the why
+ *    is stated at its definition), and its callers are exactly the two
+ *    dxb-search gates of rthc_drown() (src/rthc.c,
+ *    `@anchor:rthc-drown-lckless-neighbor-fallback` and
+ *    `@anchor:rthc-drown-lckless-dxb-neighbor`): each pairs the kind with
+ *    the environment's own dxb identity being set, the search handing the
+ *    found neighbor to the restore loop of lck_destroy(), which re-reads
+ *    the kind under the same drown - a stale "not classic" at a gate leaves
+ *    the search unrun in the same two windows the bullets above and below
+ *    name, where the process holds no classic locks of its own and the
+ *    close drops nothing;
+ *  - lck_destroy(): its own-locks drown ops go through the acquire
+ *    accessors and run only after a seize of this process made the choice -
+ *    unless the process has no seize-made choice at all: an open that fails
+ *    between its rthc_register() and the choice - the neighbor refusal of
+ *    lck_setup(), a failed lck-file open, the WSL1 refusal at the head of
+ *    lck_seize() before its choice_fcntl_once() - reaches lck_destroy()
+ *    with the word still zero, where op_setlk() reads 0 and the kernel
+ *    takes cmd 0 for F_DUPFD with the flock pointer as its argument: an
+ *    EINVAL in the usual case, the pointer out of the descriptor range, or
+ *    a success in the rare one, the pointer inside it - logged nowhere
+ *    either way (the drown only VERBOSEs its outcome), and
+ *    classic_locks_p() reads false skipping the restore - that environment
+ *    took no file locks of its own, the seize having refused before any
+ *    locking, so there is nothing of its own to restore; the same zero word
+ *    gates the dxb restore loop, which the failed-open cleanup reaches from
+ *    a process with no seize-made choice as well: no lck_op() of the
+ *    process has run before the choice, so the process holds no classic
+ *    locks on any file - the siblings' classic locks being this process's
+ *    own - and the close dropped nothing;
+ *  - two consumers return without lck_op(): the early `return
+ *    MDBX_SUCCESS` of lck_sibling_restore() and the skipped inline dxb
+ *    restore of lck_destroy() - their safety in that window rests on the
+ *    timing argument alone, and a timing argument it is, not a
+ *    happens-before relation (an acquire load would not establish it): a
+ *    classic-coded lock exists only once an lck_op() that has read the
+ *    word after that CAS - the downgrader's own retry or any later caller -
+ *    has completed its placing syscall, and a read that still answers "not
+ *    classic" past the CAS is one issued within the CAS's propagation delay,
+ *    the window its flight over the coherent memory takes and the placing
+ *    syscall outlasts; both consumers read the word sequenced after their
+ *    own close(), so a skipped restore that was needed would take the
+ *    placing syscall to complete inside that propagation delay - the two
+ *    windows do not overlap on coherent memory. A stale "not classic" at
+ *    lck_classic_locks() is bounded by the gates' re-reads above, not by
+ *    timing. The corners this timing does not bound are not proven away
+ *    here. */
+#define classic_locks_p()                                                                                              \
+  (fcntl_ops_code(atomic_load32(&fcntl_ops_word, mo_Relaxed), fcntl_ops_setlk_shift) == MDBX_F_SETLK)
+
 __cold static void choice_fcntl(void) {
-  ASSERT(!op_setlk && !op_setlkw && !op_getlk);
-  if ((globals.runtime_flags & MDBX_DBG_LEGACY_MULTIOPEN) == 0
-#if defined(__linux__) || defined(__gnu_linux__)
-      && globals.linux_kernel_version > 0x030f0000 /* OFD locks are available since 3.15, but engages here
-                                                      only for 3.16 and later kernels (i.e. LTS) because
-                                                      of reliability reasons */
-#endif                                             /* linux */
-  ) {
-    op_setlk = MDBX_F_OFD_SETLK;
-    op_setlkw = MDBX_F_OFD_SETLKW;
-    op_getlk = MDBX_F_OFD_GETLK;
+  /* The word is zero only until the choice is published, and a non-zero word
+   * is the final answer of this process: there is nothing to wait out, the
+   * readers take the winner's word (or a concurrent downgrade's) as it is. */
+  if (atomic_load32(&fcntl_ops_word, mo_AcquireRelease) != 0)
     return;
-  }
-  op_setlk = MDBX_F_SETLK;
-  op_setlkw = MDBX_F_SETLKW;
-  op_getlk = MDBX_F_GETLK;
+  /* Two threads' concurrent first opens (and the other paths that reach the
+   * choice, see choice_fcntl_once() below) used to enter this one-shot work
+   * in parallel - the loser's assert fired (a MDBX_PANIC in a checked build),
+   * and with the process's debug flags changed between the entries the
+   * interleaved writes could leave the op-codes mixed, breaking every later
+   * lock operation of the process. Here the compute is local and the
+   * publication is one CAS of the whole word: the first publisher wins, a
+   * loser's CAS fails for the word is no longer zero, and its readers take
+   * the winner's word - there is nothing left to interleave. */
+  const uint32_t chosen = ((globals.runtime_flags & MDBX_DBG_LEGACY_MULTIOPEN) == 0
+#if defined(__linux__) || defined(__gnu_linux__)
+                           && globals.linux_kernel_version > 0x030f0000 /* OFD locks are available since 3.15, but
+                                                                           engages here only for 3.16 and later kernels
+                                                                           (i.e. LTS) because of reliability reasons */
+#endif                                                                  /* linux */
+                           )
+                              ? fcntl_ops_word_ofd
+                              : fcntl_ops_word_classic;
+  (void)atomic_cas32(&fcntl_ops_word, 0, chosen);
+}
+
+/* Makes the process's one-shot choice of the op-codes when it is not made
+ * yet, with the debug flags of this moment: a MDBX_DBG_LEGACY_MULTIOPEN set
+ * later does not apply to the process any more. The paths that can run
+ * before the process's first seize make the choice here: osal_lockfile(),
+ * lck_seize() and lck_classic_locks() would otherwise take the unchosen word
+ * for the per-descriptor locks, and lck_sibling_restore() makes it for the
+ * early one-shot determinism alone, its outcome being the same either way.
+ * The other users reach the op-codes only after a seize - except the
+ * destruction of an environment whose open failed before the choice (the
+ * neighbor refusal of lck_setup(), a failed lck-file open, the WSL1 refusal
+ * at the head of lck_seize() above its choice_fcntl_once()): it reaches
+ * lck_destroy() with the word still zero, where the accessors read 0 - the
+ * kernel takes cmd 0 for F_DUPFD with the flock pointer as its argument,
+ * an EINVAL in the usual case or a success where the pointer lands inside
+ * the descriptor range (see classic_locks_p() above) - and nothing is
+ * logged at the ERROR level - and classic_locks_p() reads false - the
+ * behavior of the unchosen base, see classic_locks_p() above. */
+__cold static void choice_fcntl_once(void) {
+  if (unlikely(atomic_load32(&fcntl_ops_word, mo_AcquireRelease) == 0))
+    /* Not chosen yet: make the choice - the publishing CAS of choice_fcntl()
+     * puts this entrant's triple, or fails for a concurrent entrant has
+     * published its own while this one was computing, and the readers take
+     * the winner's word either way. */
+    choice_fcntl();
 }
 #else
-#define op_setlk MDBX_F_SETLK
-#define op_setlkw MDBX_F_SETLKW
-#define op_getlk MDBX_F_GETLK
+#define op_setlk() MDBX_F_SETLK
+#define op_setlkw() MDBX_F_SETLKW
+#define op_getlk() MDBX_F_GETLK
+/* There are no per-descriptor (OFD) locks in the build: only the classic
+ * (per-process) fcntl-locks, and nothing to choose. */
+#define classic_locks_p() (true)
+#define choice_fcntl_once() ((void)0)
+/* The classification by value of lck_op(): only the classic codes are ever
+ * passed here, so it is the plain literal comparison (the word is not
+ * re-read, see the OFD leg above). */
+#define cmd_getlk_p(cmd) ((cmd) == MDBX_F_GETLK)
+#define cmd_setlkw_p(cmd) ((cmd) == MDBX_F_SETLKW)
 #endif /* MDBX_USE_OFDLOCKS */
+
+bool lck_classic_locks(void) {
+  /* The choice is made here too: the deletion reaches this predicate before
+   * the process's first seize when a concurrent first open of another thread
+   * has registered the sibling and published its lck descriptor, but has not
+   * seized yet. */
+  /* @anchor: lck-choice-entry-lck-classic-locks */
+  choice_fcntl_once();
+  return classic_locks_p();
+}
+
+bool lck_classic_chosen(void) {
+  /* No choice_fcntl_once() here, unlike lck_classic_locks() above: the
+   * callers only skip work the kind keys (the two dxb neighbor searches of
+   * the drown, src/rthc.c), and making the choice at such a gate
+   * would publish a word the failed-open cleanup paths expect to find zero
+   * (see choice_fcntl_once() above for what the unchosen base does). Before
+   * the choice no lck_op() of the process has run, so the process holds no
+   * classic locks on any file - the siblings' classic locks are this
+   * process's own - and there is nothing for the gated work to do. In the
+   * build without the per-descriptor locks classic_locks_p() reads true
+   * before the choice as well: the classic kind is the only one there, and
+   * the gated work is right to run. */
+  return classic_locks_p();
+}
 
 int lck_op(const mdbx_filehandle_t fd, int cmd, const int lck, const off_t offset, off_t len) {
   STATIC_ASSERT(sizeof(off_t) >= sizeof(void *) && sizeof(off_t) >= sizeof(size_t));
@@ -32804,7 +37028,7 @@ int lck_op(const mdbx_filehandle_t fd, int cmd, const int lck, const off_t offse
     int rc = MDBX_FCNTL(fd, cmd, &lock_op);
     jitter4testing(true);
     if (rc != -1) {
-      if (cmd == op_getlk) {
+      if (cmd_getlk_p(cmd)) {
         ASSERT(lock_op.l_pid != getpid());
         /* Checks liveness of a process working with DB, by pid. Returns:
          *   MDBX_RESULT_TRUE   - if pid is live (the process holds a lock).
@@ -32817,20 +37041,27 @@ int lck_op(const mdbx_filehandle_t fd, int cmd, const int lck, const off_t offse
 #if MDBX_USE_OFDLOCKS
     if (ignore_enosys_and_einval(rc) == MDBX_RESULT_TRUE &&
         (cmd == MDBX_F_OFD_SETLK || cmd == MDBX_F_OFD_SETLKW || cmd == MDBX_F_OFD_GETLK)) {
-      /* fallback to non-OFD locks */
-      if (cmd == MDBX_F_OFD_SETLK)
-        cmd = MDBX_F_SETLK;
-      else if (cmd == MDBX_F_OFD_SETLKW)
-        cmd = MDBX_F_SETLKW;
-      else
-        cmd = MDBX_F_GETLK;
-      op_setlk = MDBX_F_SETLK;
-      op_setlkw = MDBX_F_SETLKW;
-      op_getlk = MDBX_F_GETLK;
+      /* fallback to non-OFD locks: the one-shot downgrade of the word, the
+       * OFD triple to the classic one (the second writer of the one-shot, see
+       * `@anchor:lck-fcntl-kind-one-shot`
+       * (docs/engineering/libmdbx-invariants.md)). One CAS publishes the
+       * whole word, so no reader can take the two kinds' codes mixed: a
+       * failed CAS means a concurrent downgrade has published the same
+       * classic triple already, and either way the word carries it now. */
+      /* @anchor: lck-op-ofd-downgrade */
+      (void)atomic_cas32(&fcntl_ops_word, fcntl_ops_word_ofd, fcntl_ops_word_classic);
+      /* The retry takes this operation's code from the word: a downgrade
+       * can no longer be concurrent with it (the word's transitions end at
+       * the classic triple), so the code read here is the final one of this
+       * process. */
+      const uint32_t word = atomic_load32(&fcntl_ops_word, mo_AcquireRelease);
+      cmd = (cmd == MDBX_F_OFD_SETLK)    ? fcntl_ops_code(word, fcntl_ops_setlk_shift)
+            : (cmd == MDBX_F_OFD_SETLKW) ? fcntl_ops_code(word, fcntl_ops_setlkw_shift)
+                                         : fcntl_ops_code(word, fcntl_ops_getlk_shift);
       continue;
     }
 #endif /* MDBX_USE_OFDLOCKS */
-    if (rc != EINTR || cmd == op_setlkw) {
+    if (rc != EINTR || cmd_setlkw_p(cmd)) {
       ASSERT(MDBX_IS_ERROR(rc));
       /* EACCES from fcntl() means a lock contention, not a permission problem. */
       return (rc == EACCES) ? EBUSY : rc;
@@ -32845,7 +37076,7 @@ static int lck_setlk_with3retries(const mdbx_filehandle_t fd, const int lck, con
   retry_left *= 3;
 #endif /* Android */
   while (true) {
-    int rc = lck_op(fd, op_setlk, lck, offset, len);
+    int rc = lck_op(fd, op_setlk(), lck, offset, len);
     if (!osal_is_sharing_violation_error(rc) || --retry_left < 1)
       return rc;
 #if defined(__ANDROID_API__)
@@ -32860,11 +37091,9 @@ static int lck_setlk_with3retries(const mdbx_filehandle_t fd, const int lck, con
 }
 
 int osal_lockfile(mdbx_filehandle_t fd, bool wait) {
-#if MDBX_USE_OFDLOCKS
-  if (unlikely(op_setlk == 0))
-    choice_fcntl();
-#endif /* MDBX_USE_OFDLOCKS */
-  const int rc = lck_op(fd, wait ? op_setlkw : op_setlk, F_WRLCK, 0, OFF_T_MAX);
+  /* @anchor: lck-choice-entry-osal-lockfile */
+  choice_fcntl_once();
+  const int rc = lck_op(fd, wait ? op_setlkw() : op_setlk(), F_WRLCK, 0, OFF_T_MAX);
   return osal_is_sharing_violation_error(rc) ? MDBX_BUSY : rc;
 }
 
@@ -32873,26 +37102,27 @@ int lck_livepid_set(MDBX_env *env) {
   ASSERT(env->pid > 0);
   if (unlikely(osal_getpid() != env->pid))
     return MDBX_PANIC;
-  const int rc = lck_op(env->lck_mmap.fd, op_setlk, F_WRLCK, env->pid, 1);
+  const int rc = lck_op(env->lck_mmap.fd, op_setlk(), F_WRLCK, env->pid, 1);
   return osal_is_sharing_violation_error(rc) ? MDBX_BUSY : rc;
 }
 
 int lck_livepid_clear(MDBX_env *env) {
   ASSERT(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
   ASSERT(env->pid > 0);
-  return lck_op(env->lck_mmap.fd, op_setlk, F_UNLCK, env->pid, 1);
+  return lck_op(env->lck_mmap.fd, op_setlk(), F_UNLCK, env->pid, 1);
 }
 
 int lck_livepid_check(MDBX_env *env, uint32_t pid) {
   ASSERT(env->lck_mmap.fd != INVALID_HANDLE_VALUE);
   ASSERT(pid > 0);
-  return lck_op(env->lck_mmap.fd, op_getlk, F_WRLCK, pid, 1);
+  return lck_op(env->lck_mmap.fd, op_getlk(), F_WRLCK, pid, 1);
 }
 
 /*---------------------------------------------------------------------------*/
 
-#if MDBX_LOCKING > MDBX_LOCKING_SYSV
-int lck_ipclock_stubinit(osal_ipclock_t *ipc) {
+#if MDBX_LOCKING > MDBX_LOCKING_SYSV && MDBX_LOCKING != MDBX_LOCKING_FUTEX
+int lck_ipclock_stubinit(MDBX_env *env, osal_ipclock_t *ipc) {
+  (void)env;
 #if MDBX_LOCKING == MDBX_LOCKING_POSIX1988
   return sem_init(ipc, false, 1) ? errno : 0;
 #elif MDBX_LOCKING == MDBX_LOCKING_POSIX2001 || MDBX_LOCKING == MDBX_LOCKING_POSIX2008
@@ -32911,7 +37141,7 @@ int lck_ipclock_destroy(osal_ipclock_t *ipc) {
 #error "FIXME"
 #endif
 }
-#endif /* MDBX_LOCKING > MDBX_LOCKING_SYSV */
+#endif /* MDBX_LOCKING > MDBX_LOCKING_SYSV, != MDBX_LOCKING_FUTEX */
 
 static int check_fstat(MDBX_env *env) {
   struct stat st;
@@ -32983,10 +37213,8 @@ __cold int lck_seize(MDBX_env *env) {
   }
 #endif /* Linux */
 
-#if MDBX_USE_OFDLOCKS
-  if (unlikely(op_setlk == 0))
-    choice_fcntl();
-#endif /* MDBX_USE_OFDLOCKS */
+  /* @anchor: lck-choice-entry-lck-seize */
+  choice_fcntl_once();
 
   if (env->lck_mmap.fd == INVALID_HANDLE_VALUE) {
     /* LY: without-lck mode (e.g. exclusive or on read-only filesystem) */
@@ -33005,7 +37233,7 @@ __cold int lck_seize(MDBX_env *env) {
   uint64_t dxb_collision_since = 0;
 retry:
   if (rc == MDBX_RESULT_TRUE) {
-    rc = lck_op(env->lck_mmap.fd, op_setlk, F_UNLCK, 0, 1);
+    rc = lck_op(env->lck_mmap.fd, op_setlk(), F_UNLCK, 0, 1);
     if (rc != MDBX_SUCCESS) {
       ERROR("%s, err %u", "unlock-before-retry", rc);
       eASSERT0(env, MDBX_IS_ERROR(rc));
@@ -33038,6 +37266,7 @@ retry:
 
     /* Bound the retries: a without-lck holder of the dxb never goes away, so spinning forever here would
      * freeze the whole process (the whole flow runs under rthc_lock()). */
+    /* @anchor: lck-seize-dxb-collision-deadline */
     const uint64_t now = osal_monotime();
     if (!dxb_collision_since)
       dxb_collision_since = now;
@@ -33063,7 +37292,7 @@ retry:
    * the seize is performed without rthc_lock(), so the exclusive holder of the lck is either another
    * process, or a sibling thread that completes its failing open and releases the lck without
    * rthc_lock(). */
-  rc = lck_op(env->lck_mmap.fd, op_setlkw, F_RDLCK, 0, 1);
+  rc = lck_op(env->lck_mmap.fd, op_setlkw(), F_RDLCK, 0, 1);
   if (rc != MDBX_SUCCESS) {
     ERROR("%s, err %u", "try-shared", rc);
     eASSERT0(env, MDBX_IS_ERROR(rc));
@@ -33090,6 +37319,7 @@ retry:
   }
 
   /* Lock against another process operating in without-lck or exclusive mode. */
+  /* @anchor: lck-seize-lock-against-without-lck */
   rc = lck_setlk_with3retries(env->lazy_fd, (env->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK, env->pid, 1);
   if (rc != MDBX_SUCCESS) {
     ERROR("%s, err %u", "lock-against-without-lck", rc);
@@ -33098,6 +37328,7 @@ retry:
   }
 
   /* Done: return with shared locking. */
+  /* @anchor: lck-seize-shared-return-false */
   return MDBX_RESULT_FALSE;
 }
 
@@ -33108,9 +37339,9 @@ int lck_downgrade(MDBX_env *env) {
 
   int rc = MDBX_SUCCESS;
   if ((env->flags & MDBX_EXCLUSIVE) == 0) {
-    rc = lck_op(env->lazy_fd, op_setlk, F_UNLCK, 0, env->pid);
+    rc = lck_op(env->lazy_fd, op_setlk(), F_UNLCK, 0, env->pid);
     if (rc == MDBX_SUCCESS)
-      rc = lck_op(env->lazy_fd, op_setlk, F_UNLCK, env->pid + 1, OFF_T_MAX - env->pid - 1);
+      rc = lck_op(env->lazy_fd, op_setlk(), F_UNLCK, env->pid + 1, OFF_T_MAX - env->pid - 1);
   }
   if (rc == MDBX_SUCCESS)
     rc = lck_setlk_with3retries(env->lck_mmap.fd, F_RDLCK, 0, 1);
@@ -33128,7 +37359,7 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
   if (unlikely(osal_getpid() != env->pid))
     return MDBX_PANIC;
 
-  const int cmd = dont_wait ? op_setlk : op_setlkw;
+  const int cmd = dont_wait ? op_setlk() : op_setlkw();
   int rc = lck_op(env->lck_mmap.fd, cmd, F_WRLCK, 0, 1);
   if (rc == MDBX_SUCCESS && (env->flags & MDBX_EXCLUSIVE) == 0) {
     rc = lck_op(env->lazy_fd, cmd, F_WRLCK, 0, env->pid);
@@ -33151,6 +37382,89 @@ int lck_upgrade(MDBX_env *env, bool dont_wait) {
   return rc;
 }
 
+/* Takes the classic locks of an in-process sibling back after a close of a
+ * descriptor of its lck-file (see lck.h for the contract). Under the
+ * per-descriptor (OFD) locks a close drops nothing of the sibling's locks and
+ * there is nothing to restore. */
+__cold int lck_sibling_restore(MDBX_env *const sibling) {
+  /* The one-shot choice is made here, before this path reads the op-codes:
+   * a pre-seize sibling - one that has published its descriptor but not
+   * seized yet, the only one this restore can reach unchosen - holds no lck
+   * locks of its own, so the restore's outcome is the same whether the
+   * choice stands or the unchosen word reads as "not the classic locks"
+   * below. The call makes this path an entrant into the choice under the
+   * held rthc_lock(); the choice's single word and its one CAS publication
+   * (the fix of
+   * https://github.com/Mithril-mine/libmdbx-devel/issues/891) leave nothing
+   * to serialize against the concurrent first opens, so the held lock does
+   * not matter here. */
+  /* @anchor: lck-choice-entry-lck-sibling-restore */
+  choice_fcntl_once();
+  if (!classic_locks_p())
+    return MDBX_SUCCESS;
+  /* The process-liveness byte is taken back first, by the non-blocking
+   * F_SETLK: while it is absent the live sibling reads as dead, with all that
+   * follows for a process believed dead - the stale-reader cleanup and the
+   * liveness probes of the flavors that reclaim a dead owner's lock. The
+   * operational byte follows: an opener that has got this byte exclusively in
+   * the meantime (lck_seize) makes its F_SETLKW wait, and the liveness byte
+   * must not be absent for that long. When the liveness restore fails, the
+   * operational byte is not taken back either: the sibling is flagged as
+   * failed, and nothing then stays held for an environment that can no longer
+   * run. The failure is logged here, once for every caller (lck_destroy() and
+   * the closes through lck_closefile_restoring_sibling()): the result of the
+   * caller's own operation is not the restore's to change, so a caller that
+   * drops the code still leaves the failure in the log and the sibling
+   * visibly failed. */
+  int rc = sibling->registered_livepid ? lck_livepid_set(sibling) : MDBX_SUCCESS;
+  if (rc == MDBX_SUCCESS)
+    rc = lck_op(sibling->lck_mmap.fd, op_setlkw(), F_RDLCK, 0, 1);
+  if (unlikely(rc != MDBX_SUCCESS)) {
+    sibling->flags |= ENV_FATAL_ERROR;
+    ERROR("%s, err %u", "the file locks of an in-process sibling are not restored after a lck-descriptor close", rc);
+  }
+  return rc;
+}
+
+/* The form of the classic data-file locks a neighbor holds: the whole file
+ * for a lck-less one (`lck == lckless_stub()`, the same marker txn-ro.c
+ * asserts) or an exclusive one, the byte of the process for a cooperative
+ * one - read-write or read-only alike, for the downgrade of any
+ * non-exclusive open (src/env.c, lck_downgrade()) unlocks the extent around
+ * the byte and leaves the byte itself taken, of the type of the whole-file
+ * lock the seize placed (`F_RDLCK` for a read-only one, src/lck-posix.c).
+ * The read pass takes the read forms, the write pass the write ones
+ * (lck_destroy() below): a whole-file R taken over a write byte would turn
+ * the byte to the shared type, so no read form may come after a write byte;
+ * within the read pass the whole-file and the byte forms are of one shared
+ * type and re-take in any order.
+ *
+ * The take is non-blocking (the `op_setlk()` idiom of the file, never the
+ * raw F_SETLK/F_SETLKW macros, which may not be the remapped 64-bit variant
+ * on some targets): lck_destroy() runs under the rthc_lock() of the drown
+ * that led to it, and a blocking take waiting there would wedge every open
+ * and close of the process - a contender that took a conflicting form in
+ * the window between the close and the restore would hold the whole process
+ * hostage (the one wait kept under rthc_lock() is lck_sibling_restore()'s
+ * take of the operational byte by the blocking op_setlkw(), by the design
+ * of https://github.com/Mithril-mine/libmdbx-devel/pull/865 - its contender
+ * holds the byte form only for the short stretch of its own seize, while a
+ * contender on the dxb may be a lck-less or an exclusive environment that
+ * holds its form for its entire lifetime; see also lck_seize()'s
+ * `@anchor:lck-seize-dxb-collision-deadline`). A
+ * contention - the lock is held by another process, the EACCES/EAGAIN class
+ * as lck_op() reports it - is a FAILED restore of that neighbor: the caller
+ * logs it, flags the neighbor ENV_FATAL_ERROR and goes on with the others,
+ * so the neighbor is marked, not left silently bare. */
+__cold static int lck_dxb_form_take(MDBX_env *const neighbor, const bool read_pass) {
+  const bool whole_file = (neighbor->flags & MDBX_EXCLUSIVE) || neighbor->lck == lckless_stub(neighbor);
+  const bool rdonly = (neighbor->flags & MDBX_RDONLY) != 0;
+  if (read_pass != rdonly)
+    return MDBX_SUCCESS /* the read pass takes the read forms, the write pass - the write forms */;
+  return lck_op(neighbor->lazy_fd, op_setlk(), rdonly ? F_RDLCK : F_WRLCK, whole_file ? 0 : neighbor->pid,
+                whole_file ? OFF_T_MAX : 1);
+}
+
 __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_pid_t current_pid) {
   eASSERT0(env, osal_getpid() == current_pid);
 
@@ -33163,9 +37477,9 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_p
             __Wpedantic_format_voidptr(inprocess_neighbor));
   } else {
     if ((env->lck_mmap.fd == INVALID_HANDLE_VALUE ||
-         /* acquire LCK exclusive */ lck_op(env->lck_mmap.fd, op_setlk, F_WRLCK, 0, OFF_T_MAX) == 0) &&
+         /* acquire LCK exclusive */ lck_op(env->lck_mmap.fd, op_setlk(), F_WRLCK, 0, OFF_T_MAX) == 0) &&
         (env->lazy_fd == INVALID_HANDLE_VALUE ||
-         /* acquire DXB exclusive */ lck_op(env->lazy_fd, op_setlk, (env->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK, 0,
+         /* acquire DXB exclusive */ lck_op(env->lazy_fd, op_setlk(), (env->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK, 0,
                                             OFF_T_MAX) == 0)) {
       VERBOSE("%p got exclusive, drown ipc-locks", __Wpedantic_format_voidptr(env));
 #if MDBX_LOCKING == MDBX_LOCKING_SYSV
@@ -33217,7 +37531,7 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_p
     inprocess_neighbor = nullptr;
   }
 
-  /* 1) POSIX's fcntl() locks (i.e. when op_setlk == F_SETLK) should be restored
+  /* 1) POSIX's fcntl() locks (i.e. when classic_locks_p()) should be restored
    * after file was closed.
    *
    * 2) File locks would be released (by kernel) while the file-descriptors will
@@ -33234,11 +37548,72 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_p
     if (unlikely(close(env->lazy_fd) != 0) && rc == MDBX_SUCCESS)
       rc = errno;
     env->lazy_fd = INVALID_HANDLE_VALUE;
-    if (op_setlk == F_SETLK && inprocess_neighbor && rc == MDBX_SUCCESS) {
-      /* restore file-lock */
-      rc = lck_op(inprocess_neighbor->lazy_fd, F_SETLKW, (inprocess_neighbor->flags & MDBX_RDONLY) ? F_RDLCK : F_WRLCK,
-                  (inprocess_neighbor->flags & MDBX_EXCLUSIVE) ? 0 : inprocess_neighbor->pid,
-                  (inprocess_neighbor->flags & MDBX_EXCLUSIVE) ? OFF_T_MAX : 1);
+  }
+  /* The restore of the neighbors stands after BOTH closes above (the dsync's
+   * and the lazy's drop the process's classic locks of the file alike), and
+   * is keyed on the identity and the kind alone: it takes the forms through
+   * the neighbors' own descriptors, not through this environment's closed
+   * one. */
+  if (classic_locks_p() && current_pid == env->pid && osal_fileid_is_set(&env->dxb_fileid)) {
+    /* Every neighbor on the data file gets its classic form back, not the
+     * first-found one: the closes above dropped ALL the classic locks of the
+     * process on this file, every neighbor's among them, and one form
+     * alone leaves the other neighbors bare - a lck-less sibling's
+     * whole-file lock next to a cooperative holder's byte, and the like.
+     * The restore runs whatever the closes answered: whether a failed close
+     * dropped the bytes is what a failed close leaves unknown, and taking
+     * back a form the process still holds changes nothing - the same way
+     * the restoring close of the twin
+     * (lck_closefile_restoring_sibling(), src/lck.c) runs past its close's
+     * failure, whose code is dropped on purpose there. The outcome is the
+     * first error across the steps: the close's own error or a restore's
+     * failure, whichever came first - a restore's failure becomes the
+     * outcome only while the result is still clean, and the close's own
+     * error stays the outcome once it is there.
+     *
+     * The takes are non-blocking (lck_dxb_form_take()): the restore runs
+     * under the rthc_lock() of the drown that led here, where a wait wedges
+     * every open and close of the process, and a contender that took a
+     * conflicting form in the close-to-restore window would hold the whole
+     * process hostage. A contention is a failed restore of that neighbor:
+     * it is logged below, the neighbor is flagged ENV_FATAL_ERROR - its
+     * locks could not be taken back, and it is marked, not left silently
+     * bare - and the loop goes on with the rest.
+     *
+     * The forms are taken in two passes, and the order is load-bearing: a
+     * new lock replaces the process's locks on the region it covers, so a
+     * whole-file F_RDLCK taken over a write byte would convert the byte to
+     * the shared type - all the read forms, the whole-file ones and the
+     * byte of a cooperative reader alike, must be back before the write
+     * ones re-take their bytes; within the read pass the forms are of one
+     * shared type, and the write whole-file form is the write type and
+     * sits safely anywhere in the write pass. The locks are
+     * taken before the lck-file's descriptor is closed below, and that
+     * order is load-bearing as before: the lck close drops the siblings'
+     * locks of that file for a moment, and this lock of the dxb-file is
+     * what keeps a fresh opener that needs the write lock out of the
+     * database while they are being taken back. The neighbors here may
+     * also be the ones found by the dxb identity for an environment with
+     * no published lck descriptor (@anchor:rthc-drown-lckless-dxb-neighbor
+     * and the fallback @anchor:rthc-drown-lckless-neighbor-fallback),
+     * without-lck siblings included - for them there is no lck close below
+     * at all. The search runs under the rthc_lock() of the drown that led
+     * here; the after-fork leg above has no neighbor of its own and never
+     * reaches this loop. */
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      for (const MDBX_env *prev = nullptr;;) {
+        MDBX_env *const neighbor = rthc_sibling_find_by_dxb(env, prev);
+        if (!neighbor)
+          break;
+        const int err = lck_dxb_form_take(neighbor, pass == 0);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          neighbor->flags |= ENV_FATAL_ERROR;
+          ERROR("%s, err %u", "the data-file locks of an in-process sibling are not restored after a close", err);
+          if (rc == MDBX_SUCCESS)
+            rc = err;
+        }
+        prev = neighbor;
+      }
     }
   }
 
@@ -33247,16 +37622,32 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_p
     if (unlikely(close(env->lck_mmap.fd) != 0) && rc == MDBX_SUCCESS)
       rc = errno;
     env->lck_mmap.fd = INVALID_HANDLE_VALUE;
-    if (op_setlk == F_SETLK && inprocess_neighbor && rc == MDBX_SUCCESS) {
-      /* restore file-locks */
-      rc = lck_op(inprocess_neighbor->lck_mmap.fd, F_SETLKW, F_RDLCK, 0, 1);
-      if (rc == MDBX_SUCCESS && inprocess_neighbor->registered_livepid)
-        rc = lck_livepid_set(inprocess_neighbor);
+    if (inprocess_neighbor && inprocess_neighbor->lck_mmap.fd != INVALID_HANDLE_VALUE) {
+      /* The close has dropped all the classic locks of the process on this
+       * file, the sibling's among them (the per-process lock rule): they are
+       * taken back by the shared restore, the liveness byte first. The
+       * restore follows a failed close as well, the way of the twin
+       * (lck_closefile_restoring_sibling(), src/lck.c): whether that close
+       * dropped the sibling's bytes is what a failed close leaves unknown,
+       * and lck_sibling_restore() logs its failures and flags the sibling
+       * itself. Its result is taken only into a still-clean outcome, the
+       * way of the dxb restore above: the close's own error stays the
+       * outcome, a restore failure becomes the outcome only when this
+       * destruction has not failed for its own reason, and the sibling is
+       * flagged by the restore either way - so this destruction flags no
+       * neighbor of its own at the tail. The gate skips a neighbor with no
+       * published lck descriptor - the one found by the dxb identity for a
+       * dying environment whose own descriptor is
+       * published (@anchor:rthc-drown-lckless-neighbor-fallback): it holds
+       * no locks of this file, so this close dropped nothing of its, and
+       * there is nothing to take back by the absent descriptor - its
+       * data-file locks are what the dxb restore above returned. */
+      const int err = lck_sibling_restore(inprocess_neighbor);
+      if (rc == MDBX_SUCCESS)
+        rc = err;
     }
   }
 
-  if (inprocess_neighbor && rc != MDBX_SUCCESS)
-    inprocess_neighbor->flags |= ENV_FATAL_ERROR;
   return rc;
 }
 
@@ -33270,7 +37661,8 @@ __cold int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_p
 /* Decision on EEXIST from semget(key, IPC_CREAT|IPC_EXCL): whether to
  * reclaim the existing semaphore set ("hit") or to bail out with an error
  * ("flee"). The `semid` of the existing set is passed so the ownership can be
- * verified; issues #80 and #159.
+ * verified; issues https://github.com/Mithril-mine/libmdbx-devel/issues/80 and
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/159.
  *
  * The question arises only when we hold the exclusive access to the LCK-file
  * of our database, so any existing set under our key is either our own stale
@@ -33416,7 +37808,8 @@ MDBX_INTERNAL int lck_ftok(int fd, const char *pathname, mdbx_ftok_t *ft) {
 }
 #endif /* MDBX_LOCKING == MDBX_LOCKING_SYSV */
 
-__cold static int lck_init_flavor(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
+#if MDBX_LOCKING != MDBX_LOCKING_FUTEX
+__cold int lck_init_flavor(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_flag) {
 #if MDBX_LOCKING == MDBX_LOCKING_SYSV
   int rc = -1, semid = -1;
   /* don't initialize semaphores twice */
@@ -33492,11 +37885,6 @@ __cold static int lck_init_flavor(MDBX_env *env, MDBX_env *inprocess_neighbor, i
   env->me_sysv_ipc.semid = semid;
   return MDBX_SUCCESS;
 
-#elif MDBX_LOCKING == MDBX_LOCKING_FUTEX
-  (void)inprocess_neighbor;
-  if (global_uniqueness_flag != MDBX_RESULT_TRUE)
-    return MDBX_SUCCESS;
-#error "FIXME: Not implemented"
 #elif MDBX_LOCKING == MDBX_LOCKING_POSIX1988
 
   /* don't initialize semaphores twice */
@@ -33586,6 +37974,8 @@ bailout:
 #endif /* MDBX_LOCKING > 0 */
 }
 
+#endif /* MDBX_LOCKING != MDBX_LOCKING_FUTEX */
+
 /* The liveness byte is taken here at DB open, for every opener regardless
  * of whether it will read or write, and released on close by rthc_drown()
  * (the semantics and its coarseness - see lck_livepid_check() in lck.h). */
@@ -33609,7 +37999,8 @@ __cold int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniq
   return rc;
 }
 
-__cold static int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const int err) {
+#if MDBX_LOCKING != MDBX_LOCKING_FUTEX
+__cold int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const int err) {
   int rc = err;
 #if MDBX_LOCKING == MDBX_LOCKING_POSIX2008 || MDBX_LOCKING == MDBX_LOCKING_SYSV
 
@@ -33619,24 +38010,17 @@ __cold static int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const 
 
   if (err == EOWNERDEAD) {
     /* We own the mutex. Clean up after dead previous owner. */
+#if MDBX_LOCKING == MDBX_LOCKING_SYSV
+    return lck_ipclock_ownerdead_recover(env, ipc);
+#else
+    /* The POSIX-2008 arm keeps its own body, for the consistent-marking must
+     * run after the reader cleanup and before the unlock-on-failure. */
+    rc = lck_ipclock_ownerdead_hosed(env, ipc);
     const bool rlocked = ipc == &env->lck->rdt_lock;
-    rc = MDBX_SUCCESS;
-    if (!rlocked) {
-      if (unlikely(env->txn)) {
-        /* env is hosed if the dead thread was ours */
-        env->flags |= ENV_FATAL_ERROR;
-        env->txn = nullptr;
-        rc = MDBX_PANIC;
-      }
-    }
-    WARNING("%clock owner died, %s", (rlocked ? 'r' : 'w'), (rc ? "this process' env is hosed" : "recovering"));
 
     int check_rc = mvcc_cleanup_dead(env, rlocked, nullptr);
     check_rc = (check_rc == MDBX_SUCCESS) ? MDBX_RESULT_TRUE : check_rc;
 
-#if MDBX_LOCKING == MDBX_LOCKING_SYSV
-    rc = (rc == MDBX_SUCCESS) ? check_rc : rc;
-#else
 #if defined(PTHREAD_MUTEX_ROBUST) || defined(pthread_mutex_consistent)
     int mreco_rc = pthread_mutex_consistent(ipc);
 #elif defined(PTHREAD_MUTEX_ROBUST_NP) || defined(pthread_mutex_consistent_np)
@@ -33654,19 +38038,12 @@ __cold static int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const 
     rc = (rc == MDBX_SUCCESS) ? check_rc : rc;
     if (MDBX_IS_ERROR(rc))
       pthread_mutex_unlock(ipc);
-#endif /* MDBX_LOCKING == MDBX_LOCKING_POSIX2008 */
     return rc;
+#endif /* MDBX_LOCKING == MDBX_LOCKING_SYSV */
   }
 #elif MDBX_LOCKING == MDBX_LOCKING_POSIX2001
   (void)ipc;
 #elif MDBX_LOCKING == MDBX_LOCKING_POSIX1988
-  (void)ipc;
-#elif MDBX_LOCKING == MDBX_LOCKING_FUTEX
-#ifdef _MSC_VER
-#pragma message("warning: TODO")
-#else
-#warning "TODO"
-#endif
   (void)ipc;
 #else
 #error "FIXME"
@@ -33677,6 +38054,7 @@ __cold static int osal_ipclock_failed(MDBX_env *env, osal_ipclock_t *ipc, const 
     env->flags |= ENV_FATAL_ERROR;
   return rc;
 }
+#endif /* MDBX_LOCKING != MDBX_LOCKING_FUTEX */
 
 #if defined(__ANDROID_API__) || defined(ANDROID) || defined(BIONIC)
 int osal_check_tid4bionic(void) {
@@ -33697,7 +38075,8 @@ int osal_check_tid4bionic(void) {
 }
 #endif /* __ANDROID_API__ || ANDROID) || BIONIC */
 
-static int osal_ipclock_lock(MDBX_env *env, osal_ipclock_t *ipc, const bool dont_wait) {
+#if MDBX_LOCKING != MDBX_LOCKING_FUTEX
+int osal_ipclock_lock(MDBX_env *env, osal_ipclock_t *ipc, const bool dont_wait) {
 #if MDBX_LOCKING == MDBX_LOCKING_POSIX2001 || MDBX_LOCKING == MDBX_LOCKING_POSIX2008
   int rc = osal_check_tid4bionic();
   if (likely(rc == 0))
@@ -33734,17 +38113,10 @@ static int osal_ipclock_lock(MDBX_env *env, osal_ipclock_t *ipc, const bool dont
 #error "FIXME"
 #endif /* MDBX_LOCKING */
 
-  if (unlikely(rc != MDBX_SUCCESS && rc != MDBX_BUSY))
-    rc = osal_ipclock_failed(env, ipc, rc);
-  /* The call-time outcome of the lock attempt, for the ordering evidence
-   * (issue #562): 0 = acquired, MDBX_RESULT_TRUE = acquired with the
-   * dead-owner recovery, MDBX_BUSY = the try-lock found it busy, otherwise
-   * the error code. */
-  MPROBE_WATCH(ipclock_lock_result, rc);
-  return rc;
+  return lck_ipclock_lock_finish(env, ipc, rc);
 }
 
-static int osal_ipclock_unlock(MDBX_env *env, osal_ipclock_t *ipc) {
+int osal_ipclock_unlock(MDBX_env *env, osal_ipclock_t *ipc) {
   int err = MDBX_ENOSYS;
 #if MDBX_LOCKING == MDBX_LOCKING_POSIX2001 || MDBX_LOCKING == MDBX_LOCKING_POSIX2008
   err = pthread_mutex_unlock(ipc);
@@ -33761,26 +38133,9 @@ static int osal_ipclock_unlock(MDBX_env *env, osal_ipclock_t *ipc) {
 #else
 #error "FIXME"
 #endif /* MDBX_LOCKING */
-  int rc = err;
-  if (unlikely(rc != MDBX_SUCCESS)) {
-    const mdbx_pid_t current_pid = osal_getpid();
-    if (current_pid != env->pid) {
-      rc = MDBX_SUCCESS /* a forked child: the lock belongs to the parent */;
-      /* The swallowed failure of a forked child's unlock (issue #562): the
-       * value is the raw error code, most often the EPERM. */
-      MPROBE_WATCH(ipclock_unlock_forkswallow, err);
-    }
-    if (current_pid == env->pid || LOG_ENABLED(MDBX_LOG_NOTICE))
-      debug_log((current_pid == env->pid) ? MDBX_LOG_FATAL : MDBX_LOG_NOTICE, "ipc-unlock()", __LINE__,
-                "failed: env %p, lck-%s %p, err %d\n", __Wpedantic_format_voidptr(env),
-                (env->lck == env->lck_mmap.lck) ? "mmap" : "stub", __Wpedantic_format_voidptr(env->lck), err);
-  }
-  /* The caller-visible outcome, evaluated on every path and thus before any
-   * failure-to-panic conversion at the call sites (issue #562): 0 = unlocked,
-   * otherwise the error code. */
-  MPROBE_WATCH(ipclock_unlock_result, rc);
-  return rc;
+  return lck_ipclock_unlock_finish(env, err);
 }
+#endif /* MDBX_LOCKING != MDBX_LOCKING_FUTEX */
 
 int lck_rdt_lock(MDBX_env *env) {
   TRACE("%s", ">>");
@@ -34355,6 +38710,7 @@ int lck_seize(MDBX_env *env) {
      *  - we need an exclusive lock for do so;
      *  - we can't lock meta-pages, otherwise other process could get an error
      *    while opening db in valid (non-conflict) mode. */
+    /* @anchor: lck-seize-win-dontwait-check */
     int err = flock_dxb(env, LCK_EXCLUSIVE | LCK_DONTWAIT, DXB_WHOLE);
     if (err != MDBX_SUCCESS) {
       ERROR("%s, err %u", "lock-against-without-lck", err);
@@ -34464,6 +38820,20 @@ int lck_init(MDBX_env *env, MDBX_env *inprocess_neighbor, int global_uniqueness_
     env->registered_livepid = env->pid;
   return rc;
 }
+
+/* There are no classic per-process locks on Windows: the file locks are bound
+ * to the file handle, so a descriptor close drops nothing of the sibling's
+ * locks and there is nothing to restore. */
+int lck_sibling_restore(MDBX_env *sibling) {
+  (void)sibling;
+  return MDBX_SUCCESS;
+}
+
+bool lck_classic_locks(void) { return false; }
+
+/* No classic per-process locks on Windows, and no choice of the kind: the
+ * locks belong to the handle, so a close drops nothing of the siblings'. */
+bool lck_classic_chosen(void) { return false; }
 
 int lck_destroy(MDBX_env *env, MDBX_env *inprocess_neighbor, const mdbx_pid_t current_pid) {
   (void)current_pid;
@@ -35465,6 +39835,28 @@ __cold int __must_check_result meta_override(MDBX_env *env, size_t target, txnid
     osal_fence_producer();
     rc = dxb_msync(env, target + 1, MDBX_SYNC_DATA | MDBX_SYNC_IODQ);
   } else {
+    /* The master's one-shot shape, both transports: no L6 walk, no alias leg - the two-phase
+     * update is NOT required here. The proof:
+     *  - the callers: the automatic rollback (purge_meta_head) and the db-format upgrade run
+     *    inside dxb_setup()'s exclusive branch (the lock file acquired, lck_rc == MDBX_RESULT_TRUE),
+     *    mdbx_env_turn_for_recovery() refuses anything but the MDBX_EXCLUSIVE non-read-only mode;
+     *    the eASSERT0 below pins exactly these two modes;
+     *  - the lock modes: while the lock file is held exclusively, no other process can open the
+     *    environment (an ordinary reader takes the lock at open), and the setup modes run before
+     *    ENV_ACTIVE with no transaction of this environment (the assert's first leg), so no
+     *    ordinary reader exists at all;
+     *  - the observers: the lck-less read-only ones alone, and for them the master's one-shot
+     *    unordered page-cache copy (the kernel's fast-string stores may become visible out of
+     *    address order, issues https://github.com/Mithril-mine/libmdbx-devel/issues/710 and
+     *    https://github.com/Mithril-mine/libmdbx/issues/380) has always been the visible behavior
+     *    of this function - the exposure the master accepts stands documented here; the alias is
+     *    per-process and the option is per-build, so a no-alias build observes exactly the
+     *    master's state space.
+     * The commit path's two-phase transports (dxb_alias_meta_commit(),
+     * dxb_pwrite_meta_draft_then_commit()) exist for the ordinary readers running concurrently
+     * with commits - a precondition meta_override() never has; the canonical begin/end shape
+     * presumes a pending meta_t with a new selectable identity, which the rollback leg does not
+     * even have (it writes the erased meta, txnid below MIN_TXNID). */
     if (MDBX_ENABLE_PGOP_STAT)
       env->lck->pgops.wops.weak += 1;
     rc = osal_pwrite(env->fd4meta, page, env->ps, pgno2bytes(env, target));
@@ -35629,6 +40021,7 @@ __cold int meta_validate(MDBX_env *env, meta_t *const meta, const page_t *const 
       geo_upper = MAX_PAGENO + 1;
   }
 
+  /* @anchor: meta-validate-geo-upper-follows-first-unallocated */
   if (geo_upper < meta->geometry.first_unallocated) {
     WARNING("meta[%u] has too less max-mapsize (%" PRIu64 "), "
             "but size of allocated space still acceptable (%" PRIu64 ")",
@@ -35650,6 +40043,7 @@ __cold int meta_validate(MDBX_env *env, meta_t *const meta, const page_t *const 
    * Copy-with-compaction by old version of libmdbx could produce DB-file less than meta.geo.lower bound, in case actual
    * filling is low or no data at all. This is not a problem as there is no damage or loss of data. Therefore it is
    * better not to consider such situation as an error, but silently correct it. */
+  /* @anchor: meta-validate-geo-now-clamped-unconditional */
   pgno_t geo_now = meta->geometry.now;
   if (geo_now < geo_lower)
     geo_now = geo_lower;
@@ -35914,7 +40308,12 @@ __hot orsi_rw_t mvcc_snapshot_oldest_rw(const MDBX_txn *const txn, const bool ma
       jitter4testing(true);
 
       const uint64_t reader_retired = atomic_load64(&lck->rdt[i].snapshot_pages_retired, mo_Relaxed);
-      const txnid_t reader_txnid = atomic_load64(&lck->rdt[i].txnid, mo_Relaxed);
+      /* the acquire txnid read anchors the pair: the writer publishes used/retired (relaxed)
+       * before txnid (release), so a publication this read observes is projected onto the
+       * validation re-reads below, on weakly-ordered CPUs too; the lemma
+       * `@anchor:reader-slot-double-read-validation-fence`
+       * (docs/engineering/libmdbx-invariants.md) states the rule */
+      const txnid_t reader_txnid = atomic_load64(&lck->rdt[i].txnid, mo_AcquireRelease);
       if (unlikely(reader_retired != atomic_load64(&lck->rdt[i].snapshot_pages_retired, mo_AcquireRelease) ||
                    reader_txnid != atomic_load64(&lck->rdt[i].txnid, mo_AcquireRelease))) {
         atomic_yield();
@@ -37061,6 +41460,7 @@ static __always_inline pgr_t page_get_inline(const uint16_t ILL, const MDBX_curs
       return check_page_complete(ILL, r.page, mc, front);
   }
 
+  /* @anchor: page-get-leaf-txn-error */
   txn->flags |= MDBX_TXN_ERROR;
   return r;
 }
@@ -37436,6 +41836,7 @@ __hot int page_touch_unmodifiable(MDBX_txn *txn, MDBX_cursor *mc, const page_t *
       return rc;
     }
 
+    /* @anchor: page-touch-unmodifiable-pnl-append */
     rc = pnl_append(&txn->wr.retired_pages, mp->pgno);
     if (unlikely(rc != MDBX_SUCCESS))
       goto fail;
@@ -39938,8 +44339,15 @@ static rthc_entry_t *rthc_table = rthc_table_static;
 /* The in-process sibling search by the file identities (dev+inode on POSIX, volume-serial+file-index
  * on Windows) of the lck-files. Returns the neighbor that still uses the same lck-file,
  * or nullptr. Must be called with rthc_lock() held. */
-__cold static MDBX_env *rthc_sibling_find(const MDBX_env *const env) {
+__cold MDBX_env *rthc_sibling_find(const MDBX_env *const env) {
   eASSERT0(env, osal_fileid_is_set(&env->lck_fileid));
+  /* The consumer fence of the publication this search reads: the neighbors'
+   * fileid is published before their lck descriptor (lck_setup()), and the
+   * guarded load of the fileid below pairs with the producers' fences the
+   * same way rthc_neighbor_check()'s one does - without it a weakly-ordered
+   * leg may service the fileid load before the guard and miss a neighbor
+   * whose descriptor is already published. */
+  osal_fence_consumer();
   for (size_t i = 0; i < rthc_count; ++i) {
     MDBX_env *const scan = rthc_table[i].env;
     if (scan == env || scan->lck_mmap.fd == INVALID_HANDLE_VALUE)
@@ -39947,6 +44355,50 @@ __cold static MDBX_env *rthc_sibling_find(const MDBX_env *const env) {
     /* the fileid is published before the descriptor, see lck_setup() */
     eASSERT0(env, osal_fileid_is_set(&scan->lck_fileid));
     if (osal_fileid_eq(&scan->lck_fileid, &env->lck_fileid))
+      return scan;
+  }
+  return nullptr;
+}
+
+/* The in-process sibling search by the file identity of the data (dxb) file,
+ * the twin of the lck-keyed search above, as an iterator: a without-lck
+ * neighbor has no lck-file identity at all (see lck_setup() for the
+ * without-lck entry) and a still-opening one has not published its lck
+ * descriptor yet, so the lck-keyed search does not see them in principle -
+ * while the classic (non-OFD) locks of both on this very file are what a
+ * close of any descriptor of it drops. Returns the neighbor following
+ * `after` (nullptr starts the scan), or nullptr when there is no more of
+ * them; the scan resumes after `after`'s table slot, which is stable while
+ * no registration/deregistration runs between the calls (the callers hold
+ * the rthc_lock() over their whole iteration). */
+/* @anchor: rthc-sibling-find-by-dxb */
+__cold MDBX_env *rthc_sibling_find_by_dxb(const MDBX_env *const env, const MDBX_env *const after) {
+  eASSERT0(env, osal_fileid_is_set(&env->dxb_fileid));
+  /* The consumer fence of the publication this search reads: the dxb-fileid
+   * is formed before the neighbors' rthc-registration (env_open()), so its
+   * visibility is ordered by the rthc_lock() of this search - the guarded
+   * load below pairs with the producers' fences the same way
+   * rthc_neighbor_check()'s one does. */
+  osal_fence_consumer();
+  size_t i = 0;
+  if (after) {
+    eASSERT0(env, after != env);
+    /* the resume position, found once per call by identity: the slot numbers
+     * move with the swap-with-last removal, the entries do not while the
+     * iteration is under the rthc_lock() */
+    while (i < rthc_count && rthc_table[i].env != after)
+      ++i;
+    if (i == rthc_count)
+      return nullptr /* nothing to resume from: the caller's `after` is gone */;
+    ++i /* resume after `after`'s own slot */;
+  }
+  for (; i < rthc_count; ++i) {
+    MDBX_env *const scan = rthc_table[i].env;
+    if (scan == env)
+      continue;
+    /* the dxb-fileid is formed before the rthc-registration */
+    eASSERT0(env, osal_fileid_is_set(&scan->dxb_fileid));
+    if (osal_fileid_eq(&scan->dxb_fileid, &env->dxb_fileid))
       return scan;
   }
   return nullptr;
@@ -40301,6 +44753,53 @@ __cold static int rthc_drown(MDBX_env *const env) {
         rc = rc ? rc : err;
       }
     }
+    if (!inprocess_neighbor && lck_classic_chosen() && osal_fileid_is_set(&env->dxb_fileid)) {
+      /* The lck-keyed search above sees only the neighbors with a published
+       * lck descriptor, but the drop below is not keyed that way: under the
+       * legacy multi-open a holder with its lck descriptor published
+       * coexists with a without-lck sibling on the same data file (the
+       * sibling's lck open genuinely failed - EACCES, a read-only
+       * filesystem), and the close of this environment's dxb descriptor
+       * drops the siblings' whole-file data-file locks the same way it drops
+       * a with-lck neighbor's. Every neighbor is found by the dxb identity
+       * - the restore of each one's form runs in lck_destroy() over the same
+       * search - and this single-neighbor answer keys the ipc-drown skip and
+       * the lck-restore; the sibling holds no locks of the lck-file (it has
+       * no descriptor of it), so only the dxb restore applies - the
+       * lck-restore there is gated by the neighbor's published descriptor.
+       * The kind gates the search (lck_classic_chosen(), the plain read of
+       * the one-shot word, no choice made): under the per-descriptor locks
+       * and on Windows a close drops nothing of the siblings' locks, so the
+       * search has nothing to repair there - and its non-null answer would
+       * only skip the ipc-drown and the lck-file truncation the lck-keyed
+       * search above keys, so those stay keyed on it alone. Before the
+       * choice no lck_op() of the process has run, and there is nothing the
+       * close could have dropped either. */
+      /* @anchor: rthc-drown-lckless-neighbor-fallback */
+      inprocess_neighbor = rthc_sibling_find_by_dxb(env, nullptr);
+    }
+  } else if (current_pid == env->pid && lck_classic_chosen() && osal_fileid_is_set(&env->dxb_fileid)) {
+    /* The neighbor search above is gated by the lck-mmap, but the drop it
+     * repairs is not: closing ANY descriptor of a file drops all the classic
+     * (non-OFD) per-process locks of the process on that file, and both ways
+     * here with no published lck descriptor - the cleanup of an open that
+     * failed in lck_setup() after the dxb descriptor was opened, and the
+     * close of a without-lck environment - close the lazy_fd below, dropping
+     * the data-file locks of the in-process siblings with it. The cleanup of
+     * the readers needs the lck-mmap, the neighbor search does not: the
+     * neighbors are found by the dxb identity, which reaches those the
+     * lck-keyed search cannot see, and lck_destroy() then restores every
+     * found neighbor's data-file lock of the same shape the with-lck path
+     * restores. A dying environment whose dxb identity never formed has
+     * nothing to key the search on. The kind gates the search as at the
+     * first branch (lck_classic_chosen()): without the classic locks in
+     * force the close below drops nothing of the siblings', and there is
+     * nothing for the search to hand to the restore. The search stays keyed
+     * to the owner's process: after a fork the child drowns the inherited
+     * registrations with current_pid != env->pid, and there are no
+     * in-process neighbors of them in the child. */
+    /* @anchor: rthc-drown-lckless-dxb-neighbor */
+    inprocess_neighbor = rthc_sibling_find_by_dxb(env, nullptr);
   }
   int err = lck_destroy(env, inprocess_neighbor, current_pid);
   env->pid = 0;
@@ -40404,6 +44903,10 @@ __cold static void rthc_afterfork_parent(void) {
 }
 
 __cold void rthc_afterfork(void) {
+  /* The child is a new process for the locking flavor as well: what it keeps
+   * per process (the FUTEX flavor's stamp) is dropped here, before any
+   * environment of the child can run. */
+  lck_futex_afterfork();
   /* The child's only thread holds both mutexes, but they may be recorded under
    * the parent's thread id, so an error-checking mutex cannot be unlocked here:
    * reinitialize them, and the condition variable a parent's thread may wait on. */
@@ -40423,6 +44926,10 @@ __cold void rthc_afterfork(void) {
       env->basal_txn->owner = env->txn ? osal_thread_self() : 0;
     if (env->lck_mmap.lck)
       osal_munmap(&env->lck_mmap);
+    /* the alias view, as the main mapping below: on the MADV_DONTFORK platforms it is already
+     * absent in the child, so the destroy's munmap is a no-op there and what actually happens
+     * is the bookkeeping's reset (the child must not hold a stale scrambled reference) */
+    meta_rw_alias_destroy(env);
     if (env->dxb_mmap.base) {
       osal_munmap(&env->dxb_mmap);
 #ifdef ENABLE_MEMCHECK
@@ -40739,7 +45246,7 @@ __cold int spill_slowpath(MDBX_txn *const txn, MDBX_cursor *const m0, const intp
   if (!need_spill)
     goto done;
 
-  /* USDT mdbx:spill__trigger (need_spill, dirty_entries, dirty_npages): see skynet/probes.md */
+  /* USDT mdbx:spill__trigger (need_spill, dirty_entries, dirty_npages): see docs/engineering/probe-bus.md */
   MDBX_DTRACE3(spill__trigger, (size_t)need_spill, (size_t)dirty_entries, (size_t)dirty_npages);
 
   if (txn->flags & MDBX_WRITEMAP) {
@@ -41119,6 +45626,36 @@ int tbl_create(MDBX_txn *txn, MDBX_cursor *mc, size_t slot, const MDBX_val *name
   return err;
 }
 
+/* Обновление N_TREE-записи уже пересозданной в этой транзакции таблицы: запись
+ * существует в снимке транзакции с прежними (в рамках этого пересоздания)
+ * флагами, таблица пуста — тело записи заменяется без изменения формы дерева
+ * MAIN_DBI. Используется повторным пересозданием той же таблицы в одной
+ * транзакции, когда слот уже привязан к новой таблице, а реестр окружения ещё
+ * держит прежние флаги. */
+__cold int tbl_rebind(MDBX_txn *txn, size_t slot, unsigned db_flags) {
+  tASSERT0(txn, db_flags & MDBX_CREATE);
+  MDBX_val body;
+  body.iov_base = memset(&txn->dbs[slot], 0, body.iov_len = sizeof(tree_t));
+  txn->dbs[slot].root = P_INVALID;
+  txn->dbs[slot].mod_txnid = txn->txnid;
+  txn->dbs[slot].flags = db_flags & DB_PERSISTENT_FLAGS;
+  cursor_couple_t couple;
+  int err = cursor_init(&couple.outer, txn, MAIN_DBI);
+  if (likely(err == MDBX_SUCCESS)) {
+    /* курсор ставится в список MAIN_DBI на время записи, как в tbl_create():
+     * операции записи отслеживают курсор (cursor_touch()) */
+    couple.outer.next = txn->cursors[MAIN_DBI];
+    txn->cursors[MAIN_DBI] = &couple.outer;
+    err = cursor_put_checklen(&couple.outer, &txn->env->kvs[slot].name, &body, N_TREE);
+    txn->cursors[MAIN_DBI] = couple.outer.next;
+    if (likely(err == MDBX_SUCCESS)) {
+      txn->flags |= MDBX_TXN_DIRTY;
+      tASSERT0(txn, (txn->dbi_state[MAIN_DBI] & DBI_DIRTY) != 0);
+    }
+  }
+  return err;
+}
+
 int tbl_refresh(MDBX_txn *txn, size_t dbi) {
   cursor_couple_t couple;
   kvx_t *const kvx = &txn->env->kvs[dbi];
@@ -41158,6 +45695,7 @@ int tbl_purge(MDBX_cursor *mc) {
     mc->txn->flags |= MDBX_TXN_DIRTY;
 
     /* Invalidate the dropped DB's cursors */
+    /* @anchor: table-purge-dbi-cursors-poor */
     const size_t dbi = cursor_dbi(mc);
     for (mc = mc->txn->cursors[dbi]; mc; mc = mc->next)
       be_poor(mc);
@@ -41341,8 +45879,6 @@ static int cutoff_leaf(MDBX_cursor *axe, unsigned alldups) {
   return cursor_del(axe, alldups);
 }
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
-
 intptr_t tree_diff_level(const MDBX_cursor *left, const MDBX_cursor *right) {
   ASSERT(left->top == right->top);
   for (intptr_t i = 0; i <= left->top; ++i) {
@@ -41381,6 +45917,10 @@ int tree_cutoff_twig(MDBX_cursor *mc, const pgno_t pgno, size_t deep, txnid_t pa
       const node_t *const branch_node = page_node(pgr.page, i);
       cASSERT0(mc, node_flags(branch_node) == 0);
       err = tree_cutoff_twig(mc, node_pgno(branch_node), deep + 1, pgr.page->txnid, whole_tree);
+      /* A fault site for the exit right after a subtree is retired, where an
+       * error returns with a page of the tree already gone: the place where
+       * the tests fail a whole-tree purge. */
+      MPROBE_FAULT(tree_cutoff_twig_child_errno, err);
       if (unlikely(err != MDBX_SUCCESS))
         return err;
     }
@@ -41625,13 +46165,19 @@ static int cutoff_storey(MDBX_cursor *begin, MDBX_cursor *end, intptr_t level, b
       if (unlikely(err != MDBX_SUCCESS))
         return err;
     }
-    if (MDBX_ENABLE_BUNCHES_REMOVAL && level < top) {
+    if (level < top) {
       err = cutoff_zikkurat(begin, end, level, end_including);
       if (unlikely(err != MDBX_SUCCESS)) {
         if (unlikely(err != MDBX_RESULT_TRUE))
           return err;
-        if (begin->flags & z_after_delete)
-          return MDBX_SUCCESS;
+        /* MDBX_RESULT_TRUE means `end` stood inside the span the zikkurat
+         * retired and carries z_after_delete. `begin` cannot carry the mark:
+         * cutoff_zikkurat() marks only the cursors that stood inside the
+         * retired span, and `begin` is never inside it - on its page the
+         * span starts above the slot (ki_begin skips it), on the other pages
+         * it fails the m3->pg[level] != mp guard, and the mark-setting path
+         * asserts that. The same holds in the dupset branch below, where
+         * the zikkurat is called again. */
         end_including = false;
       }
       cASSERT0(begin, is_filled(begin));
@@ -41641,6 +46187,7 @@ static int cutoff_storey(MDBX_cursor *begin, MDBX_cursor *end, intptr_t level, b
     while (end->pg[top] != begin->pg[top] || end->ki[top] > begin->ki[top]) {
       if (!end_including) {
         err = outer_prev(end, nullptr, nullptr, MDBX_PREV_NODUP);
+        MPROBE_FAULT(cutoff_storey_outer_prev_errno, err);
         if (unlikely(err != MDBX_SUCCESS))
           return err;
         if (end->pg[top] == begin->pg[top] && end->ki[top] == begin->ki[top])
@@ -41690,14 +46237,28 @@ static int cutoff_storey(MDBX_cursor *begin, MDBX_cursor *end, intptr_t level, b
 
   if (end->tree->items > 2) {
     const uint64_t dups = end->tree->items;
-    if (MDBX_ENABLE_BUNCHES_REMOVAL && level < top) {
+    /* The loop deletes through `end` alone, so only its copy of the count
+     * follows the b-tree per record. At the single exit below the count of
+     * the table and the copy of `begin` follow on every exit, success or
+     * error: an error that returned past them would leave the records gone
+     * and the counts untouched, and tree_cutoff_range() could not tell by
+     * the count of the table a cut that has deleted a record from one that
+     * has not. The deletions land in the cursors' copies of the tree; the
+     * header of a nested tree in the node is written on the success path by
+     * the tail below - the outer cursor_del() copies the refreshed tree of
+     * `begin` back into the node, or removes the node with the last values
+     * of the key - while the error exit returns past that tail and writes
+     * the header by itself. */
+    err = MDBX_SUCCESS;
+    if (level < top) {
       err = cutoff_zikkurat(begin, end, level, end_including);
       if (unlikely(err != MDBX_SUCCESS)) {
         if (unlikely(err != MDBX_RESULT_TRUE))
-          return err;
+          goto reconcile;
+        /* `end` carries the mark of the retired span, and `begin` cannot
+         * carry it - see the remark at the zikkurat call above. */
         end_including = false;
-        if (begin->flags & z_after_delete)
-          return MDBX_SUCCESS;
+        err = MDBX_SUCCESS;
       }
       cASSERT0(begin, is_filled(begin));
       ASSERT(tree_diff_level(begin, end) >= MDBX_RESULT_TRUE);
@@ -41706,8 +46267,9 @@ static int cutoff_storey(MDBX_cursor *begin, MDBX_cursor *end, intptr_t level, b
     while (end->pg[top] != begin->pg[top] || end->ki[top] > begin->ki[top]) {
       if (!end_including) {
         err = inner_prev(end, nullptr);
+        MPROBE_FAULT(cutoff_storey_inner_prev_errno, err);
         if (unlikely(err != MDBX_SUCCESS))
-          return err;
+          goto reconcile;
         if (end->pg[top] == begin->pg[top] && end->ki[top] == begin->ki[top])
           break;
       }
@@ -41715,17 +46277,28 @@ static int cutoff_storey(MDBX_cursor *begin, MDBX_cursor *end, intptr_t level, b
       ASSERT(tree_diff_level(begin, end) >= 0);
       err = cutoff_leaf(end, 0);
       if (unlikely(err != MDBX_SUCCESS))
-        return err;
+        goto reconcile;
       ASSERT(end->top == begin->top);
       top = end->top;
       end_including = false;
       if (end->tree->items == 2)
         break;
     }
-    ASSERT(is_pointed(begin) && is_pointed(end));
-    ASSERT(end->tree->items > 1);
+  reconcile:
     outer->tree->items -= dups - end->tree->items;
     *begin->tree = *end->tree;
+    if (unlikely(err != MDBX_SUCCESS)) {
+      /* The header is copied although `end` may have been made poor by the
+       * failed step, since be_poor() zeroes the root of an inner cursor: every
+       * such failure marks the transaction first (page_get(), cursor_push()),
+       * and the transaction marked, the copy is never committed. The page of
+       * the node is touched above, so it stays owned by this transaction. */
+      if (node_flags(outer_node) & N_TREE)
+        memcpy(node_data(outer_node), end->tree, sizeof(tree_t));
+      return err;
+    }
+    ASSERT(is_pointed(begin) && is_pointed(end));
+    ASSERT(end->tree->items > 1);
   }
 
   ASSERT(is_pointed(begin) && is_pointed(end));
@@ -41749,27 +46322,13 @@ static int cutoff_storey(MDBX_cursor *begin, MDBX_cursor *end, intptr_t level, b
   return err;
 }
 
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
-
-int tree_cutoff_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including) {
-  cASSERT1(begin, cursor_is_tracked(begin));
-  cASSERT1(end, cursor_is_tracked(end));
-  ASSERT(begin->txn == end->txn && begin->clc == end->clc && begin->dbi_state == end->dbi_state &&
-         is_inner(begin) == is_inner(end) && (begin->tree == end->tree || is_inner(begin)) && begin->top == end->top);
-
-  if (unlikely(begin->clc != end->clc))
-    return MDBX_PROBLEM;
-  if (unlikely(!is_pointed(begin) || !is_pointed(end)))
-    return MDBX_ENODATA;
-  if (unlikely(begin->top != end->top))
-    return MDBX_PROBLEM;
-
+/* The cut itself - see tree_cutoff_range() for the contract it serves. */
+static int cutoff_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including) {
 #ifndef NDEBUG
   VERBOSE(">> %s", cursor_dump_position(begin, "begin", true, false));
   VERBOSE(">> %s", cursor_dump_position(end, end_including ? "end-including" : "end-excluding", true, false));
 #endif /* NDEBUG */
 
-#if MDBX_ENABLE_BUNCHES_REMOVAL
   /* ищем ближайший к корню ярус с различием в позициях */
   const intptr_t level = tree_diff_level(begin, end);
   if (level < 0) {
@@ -41878,44 +46437,35 @@ int tree_cutoff_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including) 
   }
 
   return cutoff_storey(begin, end, level, end_including);
+}
 
-#else /* MDBX_ENABLE_BUNCHES_REMOVAL */
+int tree_cutoff_range(MDBX_cursor *begin, MDBX_cursor *end, bool end_including) {
+  cASSERT1(begin, cursor_is_tracked(begin));
+  cASSERT1(end, cursor_is_tracked(end));
+  ASSERT(begin->txn == end->txn && begin->clc == end->clc && begin->dbi_state == end->dbi_state &&
+         is_inner(begin) == is_inner(end) && (begin->tree == end->tree || is_inner(begin)) && begin->top == end->top);
 
-  intptr_t cmp = cursor_cmp(begin, end);
-  if (unlikely(cmp > 0))
+  if (unlikely(begin->clc != end->clc))
+    return MDBX_PROBLEM;
+  if (unlikely(!is_pointed(begin) || !is_pointed(end)))
     return MDBX_ENODATA;
-  if (cmp == 0 && inner_pointed(begin) && unlikely(cursor_cmp(&begin->subcur->cursor, &end->subcur->cursor) > 0))
-    return MDBX_ENODATA;
+  if (unlikely(begin->top != end->top))
+    return MDBX_PROBLEM;
 
-  int err;
-  while (cmp < 0) {
-    err = cutoff_leaf(begin, (begin->subcur && cursor_on_first(&begin->subcur->cursor)) ? MDBX_ALLDUPS : 0);
-    if (unlikely(err != MDBX_SUCCESS))
-      return err;
-    if ((begin->flags & (z_eof_soft | z_eof_hard)) != 0 ||
-        (inner_pointed(begin) && (begin->subcur->cursor.flags & (z_eof_soft | z_eof_hard))) != 0) {
-      err = outer_next(begin, nullptr, nullptr, MDBX_NEXT);
-      if (unlikely(err != MDBX_SUCCESS) && err != MDBX_NOTFOUND)
-        return err;
-    }
-    cmp = cursor_cmp(begin, end);
-  }
-
-  if (cmp == 0 && inner_pointed(begin)) {
-    cmp = cursor_cmp(&begin->subcur->cursor, &end->subcur->cursor);
-    while (cmp < 0) {
-      err = cutoff_leaf(begin, 0);
-      if (unlikely(err != MDBX_SUCCESS))
-        return err;
-      cmp = cursor_cmp(begin, end);
-      if (cmp == 0 && inner_pointed(begin))
-        cmp = cursor_cmp(&begin->subcur->cursor, &end->subcur->cursor);
-    }
-  }
-
-  return (end_including && cmp == 0 && is_filled(end)) ? cutoff_leaf(end, 0) : MDBX_SUCCESS;
-
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
+  /* A cut cannot be undone once a record is deleted: an error after that
+   * point must leave the transaction not committable. The count of the table
+   * tells the two kinds of an error apart - it follows every deletion of
+   * the cut before any error can return (INV-CUT-COUNT of
+   * docs/engineering/libmdbx-invariants.md, with the sites and the proof):
+   * changed, a record is deleted and the transaction is marked; intact,
+   * nothing is deleted and the transaction is left as the failing step
+   * leaves it. Both cursors are outer ones, so `begin->tree` is the count
+   * of the table itself, which every step of the cut follows. */
+  const uint64_t save_items = begin->tree->items;
+  const int err = cutoff_range(begin, end, end_including);
+  if (unlikely(MDBX_IS_ERROR(err) && save_items != begin->tree->items))
+    begin->txn->flags |= MDBX_TXN_ERROR;
+  return err;
 }
 
 void recalculate_merge_thresholds(MDBX_env *env) {
@@ -41925,92 +46475,7 @@ void recalculate_merge_thresholds(MDBX_env *env) {
 }
 
 int tree_drop(MDBX_cursor *mc) {
-#if MDBX_ENABLE_BUNCHES_REMOVAL
   int rc = tree_cutoff_twig(mc, mc->tree->root, 1, tbl_root_txnid(mc->txn, cursor_dbi(mc)), true);
-#else
-  const bool may_have_subtrees = !is_inner(mc) && (cursor_is_main(mc) || (mc->tree->flags & MDBX_DUPSORT));
-  int rc = tree_search(mc, nullptr, Z_FIRST);
-  if (likely(rc == MDBX_SUCCESS)) {
-    /* DUPSORT sub-DBs have no large-pages/tables. Omit scanning leaves.
-     * This also avoids any P_DUPFIX pages, which have no nodes.
-     * Also if the DB doesn't have sub-DBs and has no large/overflow
-     * pages, omit scanning leaves. */
-    if (!(may_have_subtrees | mc->tree->large_pages))
-      cursor_eject(mc);
-
-    rc = pnl_need(&mc->txn->wr.retired_pages,
-                  (size_t)mc->tree->branch_pages + (size_t)mc->tree->leaf_pages + (size_t)mc->tree->large_pages);
-    if (unlikely(rc != MDBX_SUCCESS))
-      goto bailout;
-
-    page_t *stack[CURSOR_STACK_SIZE];
-    for (intptr_t i = 0; i <= mc->top; ++i)
-      stack[i] = mc->pg[i];
-
-    while (mc->top >= 0) {
-      page_t *const mp = mc->pg[mc->top];
-      const size_t nkeys = page_numkeys(mp);
-      if (is_leaf(mp)) {
-        cASSERT0(mc, mc->top + 1 == mc->tree->height);
-        for (size_t i = 0; i < nkeys; i++) {
-          node_t *node = page_node(mp, i);
-          if (node_flags(node) & N_BIG) {
-            rc = page_retire_ex(mc, node_largedata_pgno(node), nullptr, 0);
-            if (unlikely(rc != MDBX_SUCCESS))
-              goto bailout;
-            if (!(may_have_subtrees | mc->tree->large_pages))
-              goto popup;
-          } else if (node_flags(node) & N_TREE) {
-            if (unlikely((node_flags(node) & N_DUP) == 0)) {
-              rc = /* disallowing implicit table deletion */ MDBX_INCOMPATIBLE;
-              goto bailout;
-            }
-            rc = cursor_dupsort_setup(mc, node, mp);
-            if (unlikely(rc != MDBX_SUCCESS))
-              goto bailout;
-            rc = tree_drop(&mc->subcur->cursor);
-            if (unlikely(rc != MDBX_SUCCESS))
-              goto bailout;
-          }
-        }
-      } else {
-        cASSERT0(mc, mc->top + 1 < mc->tree->height);
-        mc->checking |= z_retiring;
-        const unsigned pagetype = (is_frozen(mc->txn, mp) ? P_FROZEN : 0) +
-                                  ((mc->top + 2 == mc->tree->height) ? (mc->checking & (P_LEAF | P_DUPFIX)) : P_BRANCH);
-        for (size_t i = 0; i < nkeys; i++) {
-          node_t *node = page_node(mp, i);
-          cASSERT0(mc, (node_flags(node) & (N_BIG | N_TREE | N_DUP)) == 0);
-          const pgno_t pgno = node_pgno(node);
-          rc = page_retire_ex(mc, pgno, nullptr, pagetype);
-          if (unlikely(rc != MDBX_SUCCESS))
-            goto bailout;
-        }
-        mc->checking -= z_retiring;
-      }
-      if (!mc->top)
-        break;
-      cASSERT0(mc, nkeys > 0);
-      mc->ki[mc->top] = (indx_t)nkeys;
-      rc = cursor_sibling_right(mc);
-      if (unlikely(rc != MDBX_SUCCESS)) {
-        if (unlikely(rc != MDBX_NOTFOUND))
-          goto bailout;
-        /* no more siblings, go back to beginning of previous level. */
-      popup:
-        cursor_eject(mc);
-        mc->ki[0] = 0;
-        for (intptr_t i = 1; i <= mc->top; i++) {
-          mc->pg[i] = stack[i];
-          mc->ki[i] = 0;
-        }
-      }
-    }
-    rc = page_retire(mc, mc->pg[0]);
-  }
-
-bailout:
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
   be_poor(mc);
   return rc;
 }
@@ -42892,6 +47357,7 @@ __hot __noinline int tree_deepen_lowest(MDBX_cursor *mc) {
 
 __hot int tree_search(MDBX_cursor *mc, const MDBX_val *key, int flags) {
   int err;
+  /* @anchor: cursor-tree-search-mprobe-watch */
   MPROBE_WATCH(cursor_tree_search, 1);
   if (unlikely(mc->txn->flags & MDBX_TXN_BLOCKED)) {
     DEBUG("%s", "transaction has failed, must abort");
@@ -42909,6 +47375,7 @@ __hot int tree_search(MDBX_cursor *mc, const MDBX_val *key, int flags) {
   }
 
   const pgno_t root = mc->tree->root;
+  /* @anchor: tree-search-empty-root-notfound */
   if (unlikely(root == P_INVALID)) {
     DEBUG("%s", "tree is empty");
     cASSERT0(mc, is_poor(mc));
@@ -43156,6 +47623,15 @@ SEARCH_FOLIAGE(ordinal_usual, cmp_uint_align4, null_comparator, false, false)
 SEARCH_FOLIAGE(ordinal_usual, cmp_uint_align4, cmp_uint_unaligned, true, false)
 #endif
 
+/* Специализации uint32/64 сравнивают без проверки длин - без ветки в горячем
+ * сравнении. Защита от чтения за пределами ключа при гонке переключения
+ * компараторов слота (пересоздание таблицы в другой транзакции,
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/1003) находится в
+ * назначении методов поиска, а не в компараторах: при конфигурировании
+ * cursor_to_search_foliage()/cursor_to_search_branch() длина ключа страницы
+ * сверяется с пределами слота (lmin/lmax) и при несовпадении выбирается
+ * проверяющая длины реализация (ordinal/custom), а tbl_setup() при
+ * переключении сбрасывает кэш методов (clc_reset_methods()). */
 #if defined(cmp_uint32_align4_unchecked)
 SEARCH_FOLIAGE(uint32_usual, cmp_uint32_align4_unchecked, null_comparator, false, false)
 #else
@@ -43870,7 +48346,7 @@ static int basal_start_locked(MDBX_txn *txn, unsigned flags) {
 
   dxb_sanitize_tail(env, txn);
   env->txn = txn;
-  /* USDT mdbx:txn__write_started (txnid, front_txnid): see skynet/probes.md */
+  /* USDT mdbx:txn__write_started (txnid, front_txnid): see docs/engineering/probe-bus.md */
   MDBX_DTRACE2(txn__write_started, (uint64_t)txn->txnid, (uint64_t)txn->front_txnid);
   return MDBX_SUCCESS;
 }
@@ -43955,8 +48431,15 @@ int txn_basal_update_tbl_roots(MDBX_txn *txn) {
       cx.outer.next = txn->cursors[MAIN_DBI];
       txn->cursors[MAIN_DBI] = &cx.outer;
       TXN_FOREACH_DBI_USER(txn, i) {
-        if ((txn->dbi_state[i] & DBI_DIRTY) == 0) {
-          tASSERT0(txn, !(txn->dbi_state[i] & DBI_CREAT));
+        /* Слоенный слот (таблица удалена) пропускается целиком, независимо от
+         * прочих меток: запись о ней не восстанавливается в дереве именованных
+         * таблиц, иначе коммит «воскрешал» бы её пустой записью. Метка DBI_DIRTY
+         * родителя переживает слэйн, принесённый коммитом вложенной (цикл
+         * распространения состояния в txn_nested_join()), и без этого пропуска
+         * доходит до записи (лемма slain-table-not-resurrected-at-basal-commit
+         * docs/engineering/libmdbx-invariants.md). */
+        if ((txn->dbi_state[i] & (DBI_DIRTY | DBI_SLAIN)) != DBI_DIRTY) {
+          tASSERT0(txn, (txn->dbi_state[i] & (DBI_SLAIN | DBI_CREAT)) != DBI_CREAT);
           continue;
         }
         tASSERT0(txn, !(txn->dbi_state[i] & DBI_SLAIN));
@@ -45548,7 +50031,12 @@ static int ro_seize(MDBX_txn *txn) {
       safe64_reset(&slot->txnid, true);
       const pgno_t snap_pages_used = head.ptr_v->geometry.first_unallocated;
       const uint64_t snap_pages_retired = unaligned_peek_u64_volatile(4, head.ptr_v->pages_retired);
-      /* the loads above must complete before the txnid re-check below, on weakly-ordered CPUs too */
+      /* an explicit fence is required here because the loads above are volatile peeks of the
+       * meta-page, not C11 atomics - an acquire anchor is inexpressible for them; they must
+       * complete before the control txnid re-check below, on weakly-ordered CPUs too. Where the
+       * reads are C11 atomics, use the acquire anchor for such ordering instead - an explicit
+       * fence is the last resort, see the lemma
+       * `@anchor:explicit-fence-last-resort` (docs/engineering/libmdbx-invariants.md) */
       osal_memory_fence(mo_AcquireRelease, false);
       if (unlikely(meta_txnid(head.ptr_v) != head.txnid)) {
         /* the head meta-page changed (recycled or being rewritten) since the troika was taken,
@@ -45815,6 +50303,7 @@ int txn_ro_unpark(MDBX_txn *txn) {
     return MDBX_SUCCESS;
   }
 
+  /* @anchor: txn-ro-unpark-ousted-reset */
   const bool broken = (txn->flags & MDBX_TXN_ERROR) != 0;
   int err = txn_ro_reset(txn);
   return (err != MDBX_SUCCESS) ? err : broken ? MDBX_BAD_TXN : MDBX_OUSTED;
@@ -46477,10 +50966,10 @@ __dll_export
         0,
         15,
         0,
-        787,
+        1024,
         "", /* pre-release suffix of SemVer
-                                        0.15.0.787 */
-        {"2026-12-06T12:10:38Z", "a8474959db07b7b0f5fd8bae544bf064598e1511", "07ef948fba3b55c5cdc4aff1bd1168c25a457058", "v0.15.0-787-g07ef948f"},
+                                        0.15.0.1024 */
+        {"2026-12-20T21:09:14Z", "4b50da6a39820906e2ec9e44232396477a607815", "7bd16d635c1c2fbffc661e670dcfd63621ea41b6", "v0.15.0-1024-g7bd16d63"},
         sourcery};
 
 __dll_export

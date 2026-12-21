@@ -342,7 +342,7 @@ cmake_policy(POP)
 # enabled. Call it at the end of every CMakeLists.txt that registers tests -
 # the per-directory calls keep the directory-scoped tests visible, and cover
 # the ones registered directly (the smoke chains, the tools, the examples)
-# which bypass the add_gtest()/add_simple_test() manifest resolution (the
+# which bypass the add_gtest()/add_ut() manifest resolution (the
 # helpers scale their results themselves at registration time). Each applied
 # factor leaves its mark (MDBX_TIMEOUT_SCALED, MDBX_TIMEOUT_SCALED4MEMCHECK)
 # on the test, so repeated calls never double-apply.

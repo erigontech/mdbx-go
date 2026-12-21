@@ -91,7 +91,7 @@ class libmdbx(ConanFile):
         'mdbx.env_checkpid': ['Default', True, False],
         'mdbx.force_assertions': ['Default', True, False],
         'mdbx.have_builtin_cpu_supports': ['Auto', True, False],
-        'mdbx.locking': ['Auto', 'WindowsFileLocking', 'SystemV', 'POSIX1988', 'POSIX2001', 'POSIX2008'],
+        'mdbx.locking': ['Auto', 'WindowsFileLocking', 'SystemV', 'POSIX1988', 'POSIX2001', 'POSIX2008', 'Futex'],
         'mdbx.lto': ['Default', True, False, 'Fat'],
         'mdbx.mmap_incoherent_file_write': ['Auto', True, False],
         'mdbx.mmap_needs_jolt': ['Auto', True, False],
@@ -319,8 +319,8 @@ class libmdbx(ConanFile):
         if opt is not None:
             value = str(opt).lower()
             if value != 'auto' and value != 'default':
-                map = {'windowsfilelocking': -1, 'systemv': 5, 'posix1988': 1988,
-                       'posix2001': 2001, 'posix2008': 2008}
+                map = {'windowsfilelocking': -1, 'systemv': 5, 'futex': 6,
+                       'posix1988': 1988, 'posix2001': 2001, 'posix2008': 2008}
                 value = map[value]
                 tc.cache_variables['MDBX_LOCKING'] = value
                 self.output.highlight('MDBX_LOCKING=' +

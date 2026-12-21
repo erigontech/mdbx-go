@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-787-g07ef948f at 2026-12-06T12:10:38Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -479,6 +479,7 @@ enum txn_flags {
 };
 
 struct dbi_rename_undo;
+struct dbi_rebind_tracking;
 
 /* A database transaction.
  * Every operation requires a transaction handle. */
@@ -520,6 +521,11 @@ struct MDBX_txn {
   /* Отложенный undo переименований таблиц, выполненных в этой транзакции
      (см. dbi_rename_undo_t в dbi.c). */
   struct dbi_rename_undo *dbi_rename_undo;
+
+  /* Отложенный undo переключения реестра окружения при пересоздании таблицы
+     в этой транзакции (см. dbi_rebind_tracking_t в dbi.c), при commit вложенной
+     обязательство переходит к родителю. */
+  struct dbi_rebind_tracking *dbi_rebind_tracking;
 
   /* "Канареечные" маркеры/счетчики */
   MDBX_canary canary;
@@ -748,6 +754,34 @@ struct MDBX_env {
   osal_mmap_t dxb_mmap; /* The main data file */
 #define lazy_fd dxb_mmap.fd
   mdbx_filehandle_t dsync_fd, fd4meta;
+  /* The read-write ALIAS view of the datafile's meta-pages region: a second mapping/view of
+   * the same file, through which the commit without MDBX_WRITEMAP writes the metas with
+   * direct ordered stores. Exists only under the MDBX_META_RW_ALIAS build option (on by
+   * default; the option-off build runs the master's two-write pwrite protocol), i.e. the
+   * zero scrambled value below is the regular state of every option-off build. Only the
+   * XOR-scrambled base is ever stored and the decoded pointer exists only as a LOCAL of the
+   * commit-path and lifecycle functions - see the meta-rw-alias lemma of
+   * docs/engineering/libmdbx-invariants.md. */
+  struct {
+    /* Only the XOR-scrambled base is ever stored (`base ^ secret`), never the decoded
+     * pointer (see the comment above). */
+    uintptr_t scrambled;
+    /* the XOR-partner of the scrambled base, minted by meta_rw_secret_mint() */
+    uintptr_t secret;
+    /* the alias view's ACTUAL mapped length: the requested NUM_METAS-pages span clamped to the
+     * file/section sizes (a view may not exceed a section on Windows), used for every unmap,
+     * guard-span arithmetic and range assert - the clamp is decided once at the open and
+     * re-checked by every re-place, both in meta_rw_view_bytes(), and this field is its
+     * storage */
+    size_t length;
+    /* the pre-held slot's whole reservation, when the alias view was placed into it (0 = a
+     * candidate/plain placement): the POSIX unmap frees the whole reservation, the Windows one
+     * released it before the view was placed - either way the range is freed exactly once */
+    size_t slot_span;
+    /* whether the alias view was placed inside a guarded span (MDBX_META_RW_GUARD) - the
+     * destroy path must free what was actually placed, also for the unguarded fallback */
+    bool guarded;
+  } meta_rw;
 #if IS_WINDOWS
   HANDLE dxb_lock_event;
   HANDLE lck_lock_event;
@@ -1452,6 +1486,14 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
   static const byte range_from[] = {0x80, 0xA0, 0x80, 0x90, 0x80};
   static const byte range_to[] = {0xBF, 0xBF, 0x9F, 0xBF, 0x8F};
 
+  /* C0/C1 are N_, not X_: the documented ASCII-mode contract (the Doxygen
+   * of slice::is_printable in mdbx++/decl-slice.h++) keeps the whole lead
+   * range C0..F4 out of the printable extended codes; of these leads C0
+   * and C1 never begin a valid UTF8 sequence - the always-invalid overlong
+   * two-byte encodings - and are the only leads this map would otherwise
+   * tag X_. F5..FF are not lead bytes and stay X_. The UTF8 mode rejects
+   * C0/C1 via the default case all along, so the ASCII-mode mask test is
+   * what these entries actually change. */
   static const byte map[256] = {
       //  1   2   3   4   5   6   7   8   9   a   b   c   d   e   f
       N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, // 00
@@ -1466,8 +1508,8 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
       N_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, N_, X_, X_, // 90
       X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, // a0
       X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, // b0
-      X_, X_, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // c0
-      C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // df
+      N_, N_, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // c0
+      C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // d0
       E0, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, ED, EE, EE, // e0
       F0, F1, F1, F1, F4, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_  // f0
   };
