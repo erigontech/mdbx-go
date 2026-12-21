@@ -143,7 +143,7 @@ package mdbx
 // Without this, mdbx.c bakes __DATE__ " " __TIME__ (wall-clock build time)
 // into .rodata, so independent rebuilds of identical source never byte-match.
 #ifndef MDBX_BUILD_TIMESTAMP
-#define MDBX_BUILD_TIMESTAMP "\"unknown\""
+#define MDBX_BUILD_TIMESTAMP "unknown"
 #endif
 #include "../libmdbx/mdbx.c"
 */
