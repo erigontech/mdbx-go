@@ -58,6 +58,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.json"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/CONTRIBUTING.md"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/FUNDING.json"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/GNUmakefile"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mdbx.c"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mdbx.c++"
@@ -82,7 +84,7 @@ else()
   message(
     FATAL_ERROR
       "\nThe set of libmdbx source code files is incomplete!"
-      "  Instead just follow the https://libmdbx.dqdkfa.ru/usage.html" "  PLEASE, AVOID USING ANY OTHER TECHNIQUES.")
+      "  Instead just follow the https://libmdbx.dqdkfa.ru/docs/en/getting-started/install-build.html" "  PLEASE, AVOID USING ANY OTHER TECHNIQUES.")
 endif()
 
 # Provide version
@@ -139,11 +141,11 @@ if(NOT WIN32)
     set(MEMORYCHECK_SUPPRESSIONS_FILE
         "${CMAKE_CURRENT_SOURCE_DIR}/valgrind.supp"
         CACHE FILEPATH "Suppressions file for Valgrind" FORCE)
+    # Note: CTest appends `--suppressions=${MEMORYCHECK_SUPPRESSIONS_FILE}`
+    # on its own (from the DartConfiguration's MemoryCheckSuppressionFile),
+    # so the option must NOT be repeated here.
     set(MEMORYCHECK_COMMAND_OPTIONS
-        "--trace-children=yes --leak-check=full --track-origins=yes --expensive-definedness-checks=yes --error-exitcode=42 --error-markers=@VALGRIND --errors-for-leak-kinds=definite --fair-sched=yes --suppressions=${MEMORYCHECK_SUPPRESSIONS_FILE}"
-        CACHE STRING "Valgrind options" FORCE)
-    set(MEMORYCHECK_COMMAND_OPTIONS
-        "${MEMORYCHECK_COMMAND_OPTIONS}"
+        "--trace-children=yes --leak-check=full --track-origins=yes --expensive-definedness-checks=yes --error-exitcode=42 --error-markers=@VALGRIND --errors-for-leak-kinds=definite --fair-sched=yes"
         CACHE STRING "Valgrind options" FORCE)
   endif()
 endif()
@@ -152,6 +154,18 @@ if(NOT ((DEFINED BUILD_TESTING AND NOT BUILD_TESTING) OR (DEFINED MDBX_ENABLE_TE
   include(CTest)
   option(MDBX_ENABLE_TESTS "Build MDBX tests" ${BUILD_TESTING})
 endif()
+# With BUILD_TESTING=OFF the declaration above is skipped and the variable
+# would stay undefined, while the default of the test-related MDBX_PROBES
+# option below expands it (see `@anchor:cmake-mdbx-probes-option`): an
+# empty expansion drops the `add_option()` argument and breaks the
+# configure.
+set_if_undefined(MDBX_ENABLE_TESTS OFF)
+
+# The examples build with the tests: ON in the amalgamated sources (the
+# dist gate compiles and runs them as the extra control level), OFF for
+# the development builds by default to save the build time and the
+# artifacts; opt-in via -DMDBX_BUILD_EXAMPLES=ON.
+option(MDBX_BUILD_EXAMPLES "Build MDBX examples" ${MDBX_AMALGAMATED_SOURCE})
 
 # Try to find a C++ compiler unless sure that this is unnecessary.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
@@ -269,6 +283,9 @@ else()
     endif()
     option(INTERPROCEDURAL_OPTIMIZATION "Enable interprocedural/LTO optimization."
            ${INTERPROCEDURAL_OPTIMIZATION_DEFAULT})
+    option(MDBX_LTO_FAT_OBJECTS
+           "Generate both LTO bitcode and native object code in every object file, so the library can be consumed regardless of whether the consumer's build engages LTO. Only meaningful with GCC/CLANG; on MSVC it degrades to plain LTO."
+           OFF)
   endif()
 
   if(INTERPROCEDURAL_OPTIMIZATION)
@@ -407,6 +424,7 @@ if(NOT DEFINED MDBX_C_STANDARD)
   endif()
 endif()
 
+# @anchor: cmake-ntdll-extra-import-lib
 if(WIN32 AND EXISTS "${MDBX_SOURCE_DIR}/ntdll.def")
   if(MSVC)
     if(NOT MSVC_LIB_EXE)
@@ -572,6 +590,8 @@ cmake_dependent_option(
 add_option(MDBX TXN_CHECKOWNER "Checking transaction matches the calling thread inside libmdbx's API" ON)
 add_option(MDBX ENV_CHECKPID "Checking PID inside libmdbx's API against reuse DB environment after the fork()" AUTO)
 mark_as_advanced(MDBX_ENV_CHECKPID)
+add_option(MDBX ARCH_TSO "The target architecture provides the TSO memory model (x86/SPARC); today informational only - the meta commit is stepped on every architecture" AUTO)
+mark_as_advanced(MDBX_ARCH_TSO)
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
   add_option(MDBX DISABLE_GNU_SOURCE "Don't use GNU/Linux libc extensions" OFF)
   mark_as_advanced(MDBX_DISABLE_GNU_SOURCE)
@@ -611,8 +631,10 @@ add_option(
   ${MDBX_AVOID_MSYNC_DEFAULT})
 add_option(MDBX MMAP_NEEDS_JOLT "Assume system needs explicit syscall to sync/flush/write modified mapped memory" AUTO)
 mark_as_advanced(MDBX_MMAP_NEEDS_JOLT)
-add_option(MDBX LOCKING "Locking method (Windows=-1, SystemV=5, POSIX=1988, POSIX=2001, POSIX=2008)" AUTO)
+add_option(MDBX LOCKING "Locking method (Windows=-1, SystemV=5, POSIX=1988, POSIX=2001, POSIX=2008, Futex=6)" AUTO)
 mark_as_advanced(MDBX_LOCKING)
+add_option(MDBX AVOID_FTOK "Use own collision-resistant key derivation for System V IPC instead of the system ftok()" OFF)
+mark_as_advanced(MDBX_AVOID_FTOK)
 add_option(MDBX TRUST_RTC "Does a system have battery-backed Real-Time Clock or just a fake" AUTO)
 mark_as_advanced(MDBX_TRUST_RTC)
 add_option(
@@ -621,9 +643,28 @@ add_option(
   "Disable some checks to reduce an overhead and detection probability of database corruption to a values closer to the LMDB"
   OFF)
 mark_as_advanced(MDBX_DISABLE_VALIDATION)
-add_option(MDBX ENABLE_REFUND "Zerocost auto-compactification during write-transactions" ON)
+if(WIN32)
+  set(MDBX_ENABLE_EXCLUSIVE_FASTPATH_DEFAULT ON)
+else()
+  set(MDBX_ENABLE_EXCLUSIVE_FASTPATH_DEFAULT OFF)
+endif()
+add_option(
+  MDBX ENABLE_EXCLUSIVE_FASTPATH
+  "On Windows keep the normal write-through/dsync i/o path in MDBX_EXCLUSIVE mode, enforcing exclusivity by constant byte-range locks instead of an unshareable data file"
+  ${MDBX_ENABLE_EXCLUSIVE_FASTPATH_DEFAULT})
+mark_as_advanced(MDBX_ENABLE_EXCLUSIVE_FASTPATH)
 add_option(MDBX ENABLE_BIGFOOT
            "Chunking long list of retired pages during huge transactions commit to avoid use sequences of pages" ON)
+add_option(
+  MDBX META_RW_ALIAS
+  "Commit the metas through a read-write alias of the meta pages instead of the two-write pwrite protocol (one buffered write of a meta page less per commit, at the cost of the wild-write protection; two failure-mode costs: a failed alias reattach or re-placement retires the alias - an ERROR is logged and the environment degrades to the two-write pwrite protocol, a system-placed alias can cap further raises)"
+  ON)
+mark_as_advanced(MDBX_META_RW_ALIAS)
+cmake_dependent_option(
+  MDBX_META_RW_GUARD
+  "Place the read-write meta alias inside a guarded span of inaccessible pages (a debugging aid)" ON
+  MDBX_META_RW_ALIAS OFF)
+mark_as_advanced(MDBX_META_RW_GUARD)
 add_option(MDBX ENABLE_PGOP_STAT "Gathering statistics on pages modification operations" ON)
 add_option(MDBX ENABLE_PROFGC "Profiling of GC search and updates" OFF)
 add_option(MDBX ENABLE_PGET_STAT "Gathering the number of page get operations for each transaction" ON)
@@ -746,6 +787,7 @@ endif()
 
 # sources list
 set(LIBMDBX_PUBLIC_HEADERS mdbx.h)
+# @anchor: cmake-libmdbx-sources-list
 set(LIBMDBX_SOURCES mdbx.h "${CMAKE_CURRENT_BINARY_DIR}/config-cmake.h")
 if(MDBX_AMALGAMATED_SOURCE)
   list(APPEND LIBMDBX_SOURCES mdbx.c)
@@ -772,6 +814,7 @@ if(WIN32
     AND NOT MDBX_NATIVE_SEH)
   if(MSVC)
     enable_language(ASM_MASM)
+    # @anchor: cmake-windows-safeseh-objects
     add_library(mdbx_safeseh OBJECT "${MDBX_SOURCE_DIR}/windows-safeseh-masm.asm")
     set_target_properties(mdbx_safeseh PROPERTIES COMPILE_OPTIONS "/safeseh")
   else()
@@ -874,17 +917,30 @@ endif()
 set_target_properties(mdbx-static PROPERTIES PUBLIC_HEADER "${LIBMDBX_PUBLIC_HEADERS}")
 target_compile_definitions(mdbx-static PRIVATE MDBX_BUILD_SHARED_LIBRARY=0)
 target_setup_options(mdbx-static)
+
 libmdbx_setup_libs(mdbx-static INTERFACE)
 if(MDBX_BUILD_SHARED_LIBRARY)
+  # @anchor: cmake-mdbx-static-output-name
   set_target_properties(mdbx-static PROPERTIES OUTPUT_NAME mdbx-static)
   set(MDBX_LIBRARY mdbx)
 else()
   set_target_properties(mdbx-static PROPERTIES OUTPUT_NAME mdbx)
   set(MDBX_LIBRARY mdbx-static)
 endif()
-target_include_directories(mdbx-static INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(
+  mdbx-static
+  INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 if(MDBX_CLANG_BUILTINS_LIB)
   target_link_libraries(mdbx-static INTERFACE "${MDBX_CLANG_BUILTINS_LIB}")
+endif()
+if(MDBX_CLANG_CPU_RT_LIB)
+  # Normalized in cmake/compiler.cmake (backslash Windows paths are invalid here).
+  if(NOT MDBX_CLANG_CPU_RT_LINK)
+    file(TO_CMAKE_PATH "${MDBX_CLANG_CPU_RT_LIB}" MDBX_CLANG_CPU_RT_LINK)
+  endif()
+  if(MDBX_CLANG_CPU_RT_LINK AND NOT MDBX_CLANG_CPU_BUILTINS_OK)
+    target_link_libraries(mdbx-static INTERFACE "${MDBX_CLANG_CPU_RT_LINK}")
+  endif()
 endif()
 
 # ######################################################################################################################
@@ -934,9 +990,19 @@ if(MDBX_BUILD_SHARED_LIBRARY)
     set_target_properties(mdbx PROPERTIES LINK_FLAGS "-fvisibility=hidden")
   endif()
   list(APPEND MDBX_BUILD_FLAGS ${CMAKE_SHARED_LINKER_FLAGS})
-  target_include_directories(mdbx INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_include_directories(
+    mdbx
+    INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
   if(MDBX_CLANG_BUILTINS_LIB)
     target_link_libraries(mdbx PRIVATE "${MDBX_CLANG_BUILTINS_LIB}")
+  endif()
+  if(MDBX_CLANG_CPU_RT_LIB)
+    if(NOT MDBX_CLANG_CPU_RT_LINK)
+      file(TO_CMAKE_PATH "${MDBX_CLANG_CPU_RT_LIB}" MDBX_CLANG_CPU_RT_LINK)
+    endif()
+    if(MDBX_CLANG_CPU_RT_LINK AND NOT MDBX_CLANG_CPU_BUILTINS_OK)
+      target_link_libraries(mdbx PRIVATE "${MDBX_CLANG_CPU_RT_LINK}")
+    endif()
   endif()
 endif()
 
@@ -981,6 +1047,7 @@ endif()
 # build mdbx-tools
 if(MDBX_BUILD_TOOLS)
   if(MDBX_AMALGAMATED_SOURCE)
+    # @anchor: cmake-wingetopt-sources
     set(WINGETOPT_SRC ${MDBX_SOURCE_DIR}/mdbx-wingetopt.h)
   else()
     set(WINGETOPT_SRC ${MDBX_SOURCE_DIR}/tools/wingetopt.c ${MDBX_SOURCE_DIR}/tools/wingetopt.h)
@@ -1028,10 +1095,7 @@ if(MDBX_BUILD_SHARED_LIBRARY)
       EXPORT libmdbx
       LIBRARY DESTINATION ${MDBX_DLL_INSTALL_DESTINATION} COMPONENT runtime
       ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
-      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel
-      INCLUDES
-      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-      COMPONENT devel)
+      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel)
   else()
     install(
       TARGETS mdbx
@@ -1041,10 +1105,7 @@ if(MDBX_BUILD_SHARED_LIBRARY)
               NAMELINK_COMPONENT devel
       OBJECTS DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
       ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
-      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel
-      INCLUDES
-      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-      COMPONENT devel)
+      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel)
   endif()
 endif(MDBX_BUILD_SHARED_LIBRARY)
 
@@ -1070,6 +1131,7 @@ if(MDBX_BUILD_TOOLS)
       FILES "${MDBX_SOURCE_DIR}/man1/mdbx_chk.1" "${MDBX_SOURCE_DIR}/man1/mdbx_stat.1"
             "${MDBX_SOURCE_DIR}/man1/mdbx_copy.1" "${MDBX_SOURCE_DIR}/man1/mdbx_dump.1"
             "${MDBX_SOURCE_DIR}/man1/mdbx_load.1" "${MDBX_SOURCE_DIR}/man1/mdbx_drop.1"
+            "${MDBX_SOURCE_DIR}/man1/mdbx_defrag.1"
       DESTINATION ${MDBX_MAN_INSTALL_DESTINATION}
       COMPONENT doc)
   endif()
@@ -1084,10 +1146,7 @@ if(MDBX_INSTALL_STATIC)
       LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
       OBJECTS DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
       ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
-      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel
-      INCLUDES
-      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-      COMPONENT devel)
+      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel)
   else()
     install(
       TARGETS mdbx-static
@@ -1097,12 +1156,31 @@ if(MDBX_INSTALL_STATIC)
               NAMELINK_COMPONENT devel
       OBJECTS DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
       ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT devel
-      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel
-      INCLUDES
-      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-      COMPONENT devel)
+      PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT devel)
   endif()
 endif(MDBX_INSTALL_STATIC)
+
+# CMake package config: export the installed targets so that an installed tree
+# (and, transitively, the Conan package) is usable via find_package(mdbx CONFIG).
+if(MDBX_BUILD_SHARED_LIBRARY OR MDBX_INSTALL_STATIC)
+  install(
+    EXPORT libmdbx
+    FILE libmdbx-targets.cmake
+    NAMESPACE mdbx::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mdbx)
+  include(CMakePackageConfigHelpers)
+  configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mdbx-config.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/mdbx-config.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mdbx)
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/mdbx-config-version.cmake"
+    VERSION ${MDBX_VERSION}
+    COMPATIBILITY SameMajorVersion)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/mdbx-config.cmake"
+                "${CMAKE_CURRENT_BINARY_DIR}/mdbx-config-version.cmake"
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mdbx)
+endif()
 
 # ######################################################################################################################
 
@@ -1234,15 +1312,19 @@ endforeach(item)
 
 # provide config-cmake.h for library build info
 file(REMOVE "${MDBX_SOURCE_DIR}/config-cmake.h")
+# @anchor: cmake-configure-config-cmake
 configure_file("${MDBX_SOURCE_DIR}/config.h.in" "${CMAKE_CURRENT_BINARY_DIR}/config-cmake.h" ESCAPE_QUOTES)
 add_definitions(-DMDBX_CONFIG_H="${CMAKE_CURRENT_BINARY_DIR}/config-cmake.h")
 
 # ######################################################################################################################
 
 if(MDBX_ENABLE_TESTS)
-  add_subdirectory(examples)
+  if(MDBX_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+  endif()
 endif()
 
+# ######################################################################################################################
 # ######################################################################################################################
 
 if(NOT SUBPROJECT)

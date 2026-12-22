@@ -1,1 +1,1 @@
-{ "git_describe": "v0.14.4-0-g716ce9d5", "git_timestamp": "2026-09-18T22:53:42+03:00", "git_tree": "4b437ab251d578093abf92b5f65c568bf01004ac", "git_commit": "716ce9d5ae5458fa1de44097dc6e8f80ed1e4809", "semver": "0.14.4" }
+{ "git_describe": "v0.15.0-1056-g9ada6253", "git_timestamp": "2026-12-22T01:29:05Z", "git_tree": "5ea20dad7567d6ea2d1f6cdf171e91e73007bdc4", "git_commit": "9ada62533dcb36af17628764b6ce94a197d234e1", "semver": "0.15.0.1056" }

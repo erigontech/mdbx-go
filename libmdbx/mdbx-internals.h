@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.4-0-g716ce9d5 at 2026-09-18T22:53:42+03:00).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -22,9 +22,9 @@
 
 /* clang-format off */
 
-#define xMDBX_ALLOY 1  /* alloyed build */
+#define xMDBX_ALLOY 1 /* alloyed build */
 
-#define MDBX_BUILD_SOURCERY 571ec970123acacadaf0d5c6322948f08060cbc5ad47e04264dfa375e0355469_v0_14_4_0_g716ce9d5
+#define MDBX_BUILD_SOURCERY 396e43e451b5130038a23e852e0fa9cd1d7f6edf53e1ff8c8bfdc311b0ddc5a1_v0_15_0_1056_g9ada6253
 
 #define LIBMDBX_INTERNALS
 #define MDBX_DEPRECATED
@@ -38,6 +38,22 @@
 
 #ifdef MDBX_CONFIG_H
 #include MDBX_CONFIG_H
+#endif
+
+#ifndef MDBX_PRAGMA_PUSHPOP_MACRO
+#if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__LCC__))
+#define MDBX_PRAGMA_PUSHPOP_MACRO 1
+#else
+#define MDBX_PRAGMA_PUSHPOP_MACRO 0
+#endif
+#elif !(MDBX_PRAGMA_PUSHPOP_MACRO == 0 || MDBX_PRAGMA_PUSHPOP_MACRO == 1)
+#error MDBX_PRAGMA_PUSHPOP_MACRO must be defined as 0 or 1
+#endif /* MDBX_PRAGMA_PUSHPOP_MACRO */
+
+#if defined(_WIN32) || defined(_WIN64) || defined(_WINDOWS)
+#define IS_WINDOWS 1
+#else
+#define IS_WINDOWS 0
 #endif
 
 /*----------------------------------------------------------------------------*/
@@ -67,12 +83,6 @@
 #if (defined(__MINGW__) || defined(__MINGW32__) || defined(__MINGW64__)) && !defined(__USE_MINGW_ANSI_STDIO)
 #define __USE_MINGW_ANSI_STDIO 1
 #endif /* MinGW */
-
-#if defined(_WIN32) || defined(_WIN64) || defined(_WINDOWS)
-#define IS_WINDOWS 1
-#else
-#define IS_WINDOWS 0
-#endif
 
 #if IS_WINDOWS
 #ifndef _WIN32_WINNT
@@ -940,7 +950,11 @@ __extern_C key_t ftok(const char *, int);
 
 #if defined(__SANITIZE_ADDRESS__) && !defined(MDBX_ATTRIBUTE_NO_SANITIZE_ADDRESS)
 /* Avoid ASAN-trap due the target TLS-variable feed by Darwin's tlv_free() */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define MDBX_ATTRIBUTE_NO_SANITIZE_ADDRESS(ELSEWISE) __declspec(no_sanitize_address)
+#else
 #define MDBX_ATTRIBUTE_NO_SANITIZE_ADDRESS(ELSEWISE) __attribute__((__no_sanitize_address__, __noinline__))
+#endif
 #else
 #define MDBX_ATTRIBUTE_NO_SANITIZE_ADDRESS(ELSEWISE) ELSEWISE
 #endif
@@ -1097,6 +1111,15 @@ template <typename T, size_t N> char (&__ArraySizeHelper(T (&array)[N]))[N];
 #endif
 #endif /* -Walignment-reduction-ignored */
 
+/* NOTE: the POSIX errno/E*-macros poison for the Windows dev-tree builds
+ * is NOT pushed here. essentials.h is also included by the library's
+ * consumers (tests, tools, examples) together with the STL and other
+ * non-library headers, and the poison would break their parsing (the STL
+ * uses EINVAL/EAGAIN and errno internally). The poison is pushed instead
+ * by src/internals.h - the library-internal entry header - so it covers
+ * exactly the library code. The amalgamated (dist) sources carry no
+ * poison at all: the dist rules strip the push/pop include lines. */
+
 #if defined(xMDBX_ALLOY) && !defined(xMDBX_TOOLS)
 /* Amalgamated build */
 #define MDBX_INTERNAL static
@@ -1141,69 +1164,8 @@ typedef union bin128 {
 #endif
 } bin128_t;
 
-/*----------------------------------------------------------------------------*/
-/* Memory/Compiler barriers, cache coherence */
-
-#if __has_include(<sys/cachectl.h>)
-#include <sys/cachectl.h>
-#elif defined(__mips) || defined(__mips__) || defined(__mips64) || defined(__mips64__) || defined(_M_MRX000) ||        \
-    defined(_MIPS_) || defined(__MWERKS__) || defined(__sgi)
-/* MIPS should have explicit cache control */
-#include <sys/cachectl.h>
-#endif
-
-MDBX_MAYBE_UNUSED static inline void osal_compiler_barrier(void) {
-#if defined(__clang__) || defined(__GNUC__)
-  __asm__ __volatile__("" ::: "memory");
-#elif defined(_MSC_VER)
-  _ReadWriteBarrier();
-#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
-  __memory_barrier();
-#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
-  __compiler_barrier();
-#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
-  _Asm_sched_fence(/* LY: no-arg meaning 'all expect ALU', e.g. 0x3D3D */);
-#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
-  __fence();
-#else
-#error "Could not guess the kind of compiler, please report to us."
-#endif
-}
-
-MDBX_MAYBE_UNUSED static inline void osal_memory_barrier(void) {
-#ifdef MDBX_HAVE_C11ATOMICS
-  atomic_thread_fence(memory_order_seq_cst);
-#elif defined(__ATOMIC_SEQ_CST)
-#ifdef __clang__
-  __c11_atomic_thread_fence(__ATOMIC_SEQ_CST);
-#else
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-#elif defined(__clang__) || defined(__GNUC__)
-  __sync_synchronize();
-#elif IS_WINDOWS
-  MemoryBarrier();
-#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
-#if defined(__ia32__)
-  _mm_mfence();
-#else
-  __mf();
-#endif
-#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
-  __machine_rw_barrier();
-#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
-  _Asm_mf();
-#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
-  __lwsync();
-#else
-#error "Could not guess the kind of compiler, please report to us."
-#endif
-}
-
-/*----------------------------------------------------------------------------*/
-/* system-depended definitions */
-
 #if IS_WINDOWS
+
 #define HAVE_SYS_STAT_H
 #define HAVE_SYS_TYPES_H
 typedef HANDLE osal_thread_t;
@@ -1268,7 +1230,152 @@ static inline void osal_free(void *ptr) { HeapFree(GetProcessHeap(), 0, ptr); }
 #define strncasecmp _strnicmp /* ntdll */
 #endif
 
-#else /*----------------------------------------------------------------------*/
+typedef wchar_t pathchar_t;
+#define MDBX_PRIsPATH "ls"
+
+/*----------------------------------------------------------------------------*/
+
+typedef union osal_srwlock {
+  __anonymous_struct_extension__ struct {
+    long volatile readerCount;
+    long volatile writerCount;
+  };
+  RTL_SRWLOCK native;
+} osal_srwlock_t;
+
+typedef void(WINAPI *osal_srwlock_t_function)(osal_srwlock_t *);
+typedef BOOLEAN(WINAPI *osal_srwlock_t_try_function)(osal_srwlock_t *);
+
+#if _WIN32_WINNT < 0x0600 /* prior to Windows Vista */
+typedef enum _FILE_INFO_BY_HANDLE_CLASS {
+  FileBasicInfo,
+  FileStandardInfo,
+  FileNameInfo,
+  FileRenameInfo,
+  FileDispositionInfo,
+  FileAllocationInfo,
+  FileEndOfFileInfo,
+  FileStreamInfo,
+  FileCompressionInfo,
+  FileAttributeTagInfo,
+  FileIdBothDirectoryInfo,
+  FileIdBothDirectoryRestartInfo,
+  FileIoPriorityHintInfo,
+  FileRemoteProtocolInfo,
+  MaximumFileInfoByHandleClass
+} FILE_INFO_BY_HANDLE_CLASS,
+    *PFILE_INFO_BY_HANDLE_CLASS;
+
+typedef struct _FILE_END_OF_FILE_INFO {
+  LARGE_INTEGER EndOfFile;
+} FILE_END_OF_FILE_INFO, *PFILE_END_OF_FILE_INFO;
+
+#define REMOTE_PROTOCOL_INFO_FLAG_LOOPBACK 0x00000001
+#define REMOTE_PROTOCOL_INFO_FLAG_OFFLINE 0x00000002
+
+typedef struct _FILE_REMOTE_PROTOCOL_INFO {
+  USHORT StructureVersion;
+  USHORT StructureSize;
+  DWORD Protocol;
+  USHORT ProtocolMajorVersion;
+  USHORT ProtocolMinorVersion;
+  USHORT ProtocolRevision;
+  USHORT Reserved;
+  DWORD Flags;
+  struct {
+    DWORD Reserved[8];
+  } GenericReserved;
+  struct {
+    DWORD Reserved[16];
+  } ProtocolSpecificReserved;
+} FILE_REMOTE_PROTOCOL_INFO, *PFILE_REMOTE_PROTOCOL_INFO;
+
+#endif /* _WIN32_WINNT < 0x0600 (prior to Windows Vista) */
+
+typedef BOOL(WINAPI *MDBX_GetFileInformationByHandleEx)(_In_ HANDLE hFile,
+                                                        _In_ FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
+                                                        _Out_ LPVOID lpFileInformation, _In_ DWORD dwBufferSize);
+
+typedef BOOL(WINAPI *MDBX_GetVolumeInformationByHandleW)(
+    _In_ HANDLE hFile, _Out_opt_ LPWSTR lpVolumeNameBuffer, _In_ DWORD nVolumeNameSize,
+    _Out_opt_ LPDWORD lpVolumeSerialNumber, _Out_opt_ LPDWORD lpMaximumComponentLength,
+    _Out_opt_ LPDWORD lpFileSystemFlags, _Out_opt_ LPWSTR lpFileSystemNameBuffer, _In_ DWORD nFileSystemNameSize);
+
+typedef DWORD(WINAPI *MDBX_GetFinalPathNameByHandleW)(_In_ HANDLE hFile, _Out_ LPWSTR lpszFilePath,
+                                                      _In_ DWORD cchFilePath, _In_ DWORD dwFlags);
+
+typedef BOOL(WINAPI *MDBX_SetFileInformationByHandle)(_In_ HANDLE hFile,
+                                                      _In_ FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
+                                                      _Out_ LPVOID lpFileInformation, _In_ DWORD dwBufferSize);
+
+typedef NTSTATUS(NTAPI *MDBX_NtFsControlFile)(IN HANDLE FileHandle, IN OUT HANDLE Event,
+                                              IN OUT PVOID /* PIO_APC_ROUTINE */ ApcRoutine, IN OUT PVOID ApcContext,
+                                              OUT PIO_STATUS_BLOCK IoStatusBlock, IN ULONG FsControlCode,
+                                              IN OUT PVOID InputBuffer, IN ULONG InputBufferLength,
+                                              OUT OPTIONAL PVOID OutputBuffer, IN ULONG OutputBufferLength);
+
+typedef uint64_t(WINAPI *MDBX_GetTickCount64)(void);
+
+#if !defined(_WIN32_WINNT_WIN8) || _WIN32_WINNT < _WIN32_WINNT_WIN8
+typedef struct _WIN32_MEMORY_RANGE_ENTRY {
+  PVOID VirtualAddress;
+  SIZE_T NumberOfBytes;
+} WIN32_MEMORY_RANGE_ENTRY, *PWIN32_MEMORY_RANGE_ENTRY;
+#endif /* Windows 8.x */
+
+typedef BOOL(WINAPI *MDBX_PrefetchVirtualMemory)(HANDLE hProcess, ULONG_PTR NumberOfEntries,
+                                                 PWIN32_MEMORY_RANGE_ENTRY VirtualAddresses, ULONG Flags);
+
+typedef enum _SECTION_INHERIT { ViewShare = 1, ViewUnmap = 2 } SECTION_INHERIT;
+
+typedef NTSTATUS(NTAPI *MDBX_NtExtendSection)(IN HANDLE SectionHandle, IN PLARGE_INTEGER NewSectionSize);
+
+typedef NTSTATUS(NTAPI *MDBX_NtFlushBuffersFileEx)(IN HANDLE FileHandle, IN ULONG Flags, IN OPTIONAL PVOID Parameters,
+                                                   IN ULONG ParametersSize, OUT PIO_STATUS_BLOCK IoStatusBlock);
+
+typedef LSTATUS(WINAPI *MDBX_RegGetValueA)(HKEY hkey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType,
+                                           PVOID pvData, LPDWORD pcbData);
+
+typedef long(WINAPI *MDBX_CoCreateGuid)(bin128_t *guid);
+
+NTSYSAPI ULONG RtlRandomEx(PULONG Seed);
+
+typedef BOOL(WINAPI *MDBX_SetFileIoOverlappedRange)(HANDLE FileHandle, PUCHAR OverlappedRangeStart, ULONG Length);
+
+struct libmdbx_imports {
+  osal_srwlock_t_function srwl_Init;
+  osal_srwlock_t_function srwl_AcquireShared;
+  osal_srwlock_t_function srwl_ReleaseShared;
+  osal_srwlock_t_function srwl_AcquireExclusive;
+  osal_srwlock_t_function srwl_ReleaseExclusive;
+  osal_srwlock_t_try_function srwl_TryAcquireExclusive;
+  MDBX_NtExtendSection NtExtendSection;
+  MDBX_NtFlushBuffersFileEx NtFlushBuffersFileEx;
+  MDBX_GetFileInformationByHandleEx GetFileInformationByHandleEx;
+  MDBX_GetVolumeInformationByHandleW GetVolumeInformationByHandleW;
+  MDBX_GetFinalPathNameByHandleW GetFinalPathNameByHandleW;
+  MDBX_SetFileInformationByHandle SetFileInformationByHandle;
+  MDBX_NtFsControlFile NtFsControlFile;
+  MDBX_PrefetchVirtualMemory PrefetchVirtualMemory;
+  MDBX_GetTickCount64 GetTickCount64;
+  MDBX_RegGetValueA RegGetValueA;
+  MDBX_SetFileIoOverlappedRange SetFileIoOverlappedRange;
+  MDBX_CoCreateGuid CoCreateGuid;
+};
+
+#ifndef __cplusplus
+MDBX_INTERNAL void windows_import(void);
+MDBX_INTERNAL int osal_mb2w(const char *const src, wchar_t **const pdst);
+#endif /* !__cplusplus */
+
+MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_pathname_absent_error(int err) {
+  return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+}
+
+MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_sharing_violation_error(int err) {
+  return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+}
+#else
 
 typedef pthread_t osal_thread_t;
 typedef pthread_key_t osal_thread_key_t;
@@ -1285,7 +1392,103 @@ typedef pthread_mutex_t osal_fastmutex_t;
 #define osal_realloc realloc
 #define osal_free free
 #define osal_strdup strdup
-#endif /* Platform */
+
+typedef char pathchar_t;
+#define MDBX_PRIsPATH "s"
+
+MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_pathname_absent_error(int err) {
+  return err == ENOENT || err == ENOTDIR;
+}
+
+MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_sharing_violation_error(int err) {
+  /* LY: Legacy/Bogus NFS lock-managers could return EACCES in such cases.
+   * However, we need to move forward, not tinker with old, problematic systems. */
+  return err == EAGAIN || err == EBUSY || (EWOULDBLOCK != EAGAIN && err == EWOULDBLOCK) || err == EDEADLK;
+}
+#endif /* IS_WINDOWS */
+
+/*----------------------------------------------------------------------------*/
+/* Memory/Compiler barriers, cache coherence */
+
+#if __has_include(<sys/cachectl.h>)
+#include <sys/cachectl.h>
+#elif defined(__mips) || defined(__mips__) || defined(__mips64) || defined(__mips64__) || defined(_M_MRX000) ||        \
+    defined(_MIPS_) || defined(__MWERKS__) || defined(__sgi)
+/* MIPS should have explicit cache control */
+#include <sys/cachectl.h>
+#endif
+
+MDBX_MAYBE_UNUSED static inline void osal_fence_full(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_seq_cst);
+#elif defined(__ATOMIC_SEQ_CST)
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+#elif defined(__clang__) || defined(__GNUC__)
+  __sync_synchronize();
+#elif IS_WINDOWS
+  MemoryBarrier();
+#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
+#if defined(__ia32__)
+  _mm_mfence();
+#else
+  __mf();
+#endif
+#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
+  __machine_rw_barrier();
+#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
+  _Asm_mf();
+#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
+  __lwsync();
+#else
+#error "Could not guess the kind of compiler, please report to us."
+#endif
+}
+
+/* A consumer (acquire-side) fence: no later load/store may be reordered
+ * before the prior reads. Must be applied after the access being ordered. */
+MDBX_MAYBE_UNUSED static inline void osal_fence_consumer(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_acquire);
+#elif defined(__ATOMIC_ACQUIRE) && (defined(__clang__) || defined(__GNUC__))
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_ACQUIRE);
+#else
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+  /* TSO: acquire ordering only requires the compiler barrier */
+  _ReadWriteBarrier();
+#else
+  osal_fence_full();
+#endif
+}
+
+/* A producer (release-side) fence: no earlier load/store may be reordered
+ * after the subsequent writes. Must be applied before the access being
+ * ordered. */
+MDBX_MAYBE_UNUSED static inline void osal_fence_producer(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_release);
+#elif defined(__ATOMIC_RELEASE) && (defined(__clang__) || defined(__GNUC__))
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_RELEASE);
+#else
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+  /* TSO: release ordering only requires the compiler barrier */
+  _ReadWriteBarrier();
+#else
+  osal_fence_full();
+#endif
+}
+
+/*----------------------------------------------------------------------------*/
+/* system-depended definitions */
 
 #if __GLIBC_PREREQ(2, 12) || defined(__FreeBSD__) || defined(malloc_usable_size)
 #define osal_malloc_usable_size(ptr) malloc_usable_size(ptr)
@@ -1306,16 +1509,8 @@ LIBMDBX_API char *osal_strdup(const char *str);
 /*----------------------------------------------------------------------------*/
 /* OS abstraction layer stuff */
 
-#if IS_WINDOWS
-typedef wchar_t pathchar_t;
-#define MDBX_PRIsPATH "ls"
-#else
-typedef char pathchar_t;
-#define MDBX_PRIsPATH "s"
-#endif
-
 MDBX_MAYBE_UNUSED static inline bool osal_yield(void) {
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   return SleepEx(0, true) == WAIT_IO_COMPLETION;
 #else
   return sched_yield() != 0;
@@ -1331,13 +1526,13 @@ typedef struct osal_mmap {
   size_t limit;   /* mapping length, but NOT a size of file nor DB */
   size_t current; /* mapped region size, i.e. the size of file and DB */
   uint64_t filesize /* in-process cache of a file size */;
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   HANDLE section; /* memory-mapped section handle */
 #endif
 } osal_mmap_t;
 
 #ifndef MDBX_HAVE_PWRITEV
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
 
 #define MDBX_HAVE_PWRITEV 0
 
@@ -1374,7 +1569,7 @@ typedef struct osal_mmap {
 #endif /* MDBX_HAVE_PWRITEV */
 
 typedef struct ior_item {
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   OVERLAPPED ov;
 #define ior_sgv_gap4terminator 1
 #define ior_sgv_element FILE_SEGMENT_ELEMENT
@@ -1397,7 +1592,7 @@ typedef struct ior_item {
 typedef struct osal_ioring {
   unsigned slots_left;
   unsigned allocated;
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
 #define IOR_STATE_LOCKED 1
   HANDLE overlapped_fd;
   unsigned pagesize;
@@ -1427,7 +1622,7 @@ typedef struct osal_ioring {
 
 MDBX_MAYBE_UNUSED static inline mdbx_pid_t osal_getpid(void) {
   STATIC_ASSERT(sizeof(mdbx_pid_t) <= sizeof(uint32_t));
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   return GetCurrentProcessId();
 #else
   STATIC_ASSERT(sizeof(pid_t) <= sizeof(uint32_t));
@@ -1438,7 +1633,7 @@ MDBX_MAYBE_UNUSED static inline mdbx_pid_t osal_getpid(void) {
 MDBX_MAYBE_UNUSED static inline uintptr_t osal_thread_self(void) {
   mdbx_tid_t thunk;
   STATIC_ASSERT(sizeof(uintptr_t) >= sizeof(thunk));
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   thunk = GetCurrentThreadId();
 #else
   thunk = pthread_self();
@@ -1446,11 +1641,68 @@ MDBX_MAYBE_UNUSED static inline uintptr_t osal_thread_self(void) {
   return (uintptr_t)thunk;
 }
 
+/*----------------------------------------------------------------------------*/
+/* Futex-like wait-on-address primitives for the MDBX_LOCKING_FUTEX flavor.
+ * The generic robust-mutex mechanics live in src/lck-futex.c; these are the
+ * per-OS bindings, implemented in src/osal/posix/osal-futex.c (macOS 14.4+
+ * via os_sync_wait_on_address, other OSes are the future arms).
+ * The declarations follow the definitions: on Windows the binding file is
+ * not compiled at all, and no C++ TU defines these (in the amalgamated/alloy
+ * builds MDBX_INTERNAL is static, so a declaration without a definition is
+ * a -Werror). */
+#if !IS_WINDOWS && !defined(__cplusplus)
+
+/** \brief Whether the wait-on-address binding is usable on this host.
+ * The primitives may be weak-imported (macOS), so the resolved flavor could
+ * run on a host without the kernel support: then the environment creation
+ * fails with MDBX_ENOSYS instead of hanging. */
+MDBX_INTERNAL bool osal_futex_usable(void);
+
+/** \brief Blocks the calling thread until the 64-bit value at `addr` differs
+ * from `value`, or another thread/process wakes the address, or the timeout
+ * expires. The timeout must be at least one nanosecond. volatile marks the
+ * word the kernel may change behind our back.
+ * \param shared  whether the word is shared between the processes (the
+ *   mapping of the lck-file) or is private to this process (the lck-less
+ *   stub): the binding picks the matching mode, and every wait and wake of
+ *   one address must agree on it.
+ * \return 0 when the wait has been left before the timeout (woken, or the
+ *   value differs already - the caller must re-read the word in any case),
+ *   ETIMEDOUT at the expiry, otherwise an errno-like code (EINTR for spurious
+ *   wakeups, ENOMEM/EFAULT for the transient early returns of a low-memory
+ *   host, ENOSYS when unavailable). */
+MDBX_INTERNAL int osal_futex_wait(volatile void *addr, uint64_t value, uint64_t timeout_ns, bool shared);
+
+/** \brief Wakes all threads/processes waiting on the 8-byte word at `addr`
+ * (the wake must match the wait's address, size and `shared` mode).
+ * Silently does nothing when nobody is waiting. */
+MDBX_INTERNAL void osal_futex_wake_all(volatile void *addr, bool shared);
+
+#endif /* !IS_WINDOWS && !__cplusplus */
+
+/* The identity of a file: on POSIX the dev+inode pair from fstat()/stat(), on Windows the volume
+ * serial number with the file index from BY_HANDLE_FILE_INFORMATION. A zeroed structure denotes
+ * "not set/unknown". Note: this is a system-level identity of the given file, but NOT a content
+ * identity: a copy/backup of a database has another fileid, and a hardlink shares it. */
+typedef struct osal_fileid {
+  uint64_t a, b;
+} osal_fileid_t;
+
+MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline bool osal_fileid_eq(const osal_fileid_t *a,
+                                                                               const osal_fileid_t *b) {
+  return a->a == b->a && a->b == b->b;
+}
+MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline bool osal_fileid_is_set(const osal_fileid_t *id) {
+  return id->a || id->b;
+}
+
 #ifndef __cplusplus
+MDBX_INTERNAL int osal_fileid_by_path(const pathchar_t *pathname, osal_fileid_t *id);
+MDBX_INTERNAL int osal_fileid_by_fd(mdbx_filehandle_t fd, osal_fileid_t *id);
 
 /* Actually this is not ioring for now, but on the way. */
 MDBX_INTERNAL int osal_ioring_create(osal_ioring_t *
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
                                      ,
                                      bool enable_direct, mdbx_filehandle_t overlapped_fd
 #endif /* Windows */
@@ -1476,7 +1728,7 @@ MDBX_MAYBE_UNUSED static inline unsigned osal_ioring_used(const osal_ioring_t *i
 
 MDBX_MAYBE_UNUSED static inline int osal_ioring_prepare(osal_ioring_t *ior, size_t items, size_t bytes) {
   items = (items > 32) ? items : 32;
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   if (ior->direct) {
     const size_t npages = bytes >> ior->pagesize_ln2;
     items = (items > npages) ? items : npages;
@@ -1490,7 +1742,7 @@ MDBX_MAYBE_UNUSED static inline int osal_ioring_prepare(osal_ioring_t *ior, size
   return osal_ioring_resize(ior, items);
 }
 
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
 MDBX_INTERNAL HANDLE ior_get_event(osal_ioring_t *ior);
 MDBX_INTERNAL void ior_put_event(osal_ioring_t *ior, HANDLE event);
 #endif
@@ -1501,6 +1753,8 @@ MDBX_INTERNAL void ior_put_event(osal_ioring_t *ior, HANDLE event);
 #if (defined(__GLIBC__) && __GLIBC_PREREQ(2, 1)) && (defined(_GNU_SOURCE) || defined(_BSD_SOURCE))
 #define osal_asprintf asprintf
 #define osal_vasprintf vasprintf
+MDBX_MAYBE_UNUSED extern int asprintf(char **strp, const char *fmt, ...);
+MDBX_MAYBE_UNUSED extern int vasprintf(char **strp, const char *fmt, va_list ap);
 #else
 MDBX_MAYBE_UNUSED MDBX_INTERNAL MDBX_PRINTF_ARGS(2, 3) int osal_asprintf(char **strp, const char *fmt, ...);
 MDBX_INTERNAL int osal_vasprintf(char **strp, const char *fmt, va_list ap);
@@ -1514,7 +1768,12 @@ MDBX_INTERNAL int osal_vasprintf(char **strp, const char *fmt, va_list ap);
 #define MADV_DONTDUMP MADV_NOCORE
 #endif /* MADV_NOCORE -> MADV_DONTDUMP */
 
-MDBX_MAYBE_UNUSED MDBX_INTERNAL void osal_jitter(bool tiny);
+/* No MDBX_INTERNAL here, deliberately: the header-inlined jitter4testing()
+ * references osal_jitter() in every TU compiled with MDBX_DEBUG > 0,
+ * including the foreign TUs (the white-box tests), so the definition must
+ * stay externally linkable although the alloyed build makes the other
+ * internals static. */
+MDBX_MAYBE_UNUSED void osal_jitter(bool tiny);
 
 /* max bytes to write in one call */
 #if defined(_WIN64)
@@ -1563,12 +1822,20 @@ MDBX_MAYBE_UNUSED MDBX_INTERNAL void osal_jitter(bool tiny);
 #endif /* !Windows */
 
 MDBX_MAYBE_UNUSED static inline int osal_get_errno(void) {
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   DWORD rc = GetLastError();
 #else
   int rc = errno;
 #endif
   return rc;
+}
+
+MDBX_MAYBE_UNUSED static inline void osal_set_errno(int err) {
+#if IS_WINDOWS
+  SetLastError(err);
+#else
+  errno = err;
+#endif
 }
 
 #ifndef osal_memalign_alloc
@@ -1594,7 +1861,11 @@ MDBX_INTERNAL int osal_pwritev(mdbx_filehandle_t fd, struct iovec *iov, size_t s
 MDBX_INTERNAL int osal_pread(mdbx_filehandle_t fd, void *buf, size_t bytes, uint64_t offset);
 MDBX_INTERNAL int osal_pwrite(mdbx_filehandle_t fd, const void *buf, size_t bytes, uint64_t offset);
 MDBX_INTERNAL int osal_write(mdbx_filehandle_t fd, const void *buf, size_t bytes);
-#if defined(_WIN32) || defined(_WIN64)
+/* Auxiliary (stub) writes routed through the handle that owns the per-txn body
+ * lock; see the comment at the definitions in osal.c. */
+MDBX_INTERNAL int osal_dxb_write_stub(const MDBX_env *env, const void *buf, size_t bytes, uint64_t offset);
+MDBX_INTERNAL int osal_dxb_write_stubv(const MDBX_env *env, struct iovec *iov, size_t sgvcnt, uint64_t offset);
+#if IS_WINDOWS
 MDBX_INTERNAL int osal_pwrite_ev(mdbx_filehandle_t fd, HANDLE ev, const void *buf, size_t bytes, uint64_t offset);
 MDBX_INTERNAL int osal_pread_ev(mdbx_filehandle_t fd, HANDLE ev, void *buf, size_t bytes, uint64_t offset);
 #endif
@@ -1621,7 +1892,7 @@ enum osal_openfile_purpose {
   MDBX_OPEN_DXB_READ,
   MDBX_OPEN_DXB_LAZY,
   MDBX_OPEN_DXB_DSYNC,
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
   MDBX_OPEN_DXB_OVERLAPPED,
   MDBX_OPEN_DXB_OVERLAPPED_DIRECT,
 #endif /* Windows */
@@ -1633,7 +1904,7 @@ enum osal_openfile_purpose {
 
 MDBX_MAYBE_UNUSED static inline bool osal_isdirsep(pathchar_t c) {
   return
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
       c == '\\' ||
 #endif
       c == '/';
@@ -1648,6 +1919,8 @@ MDBX_INTERNAL int osal_openfile(const enum osal_openfile_purpose purpose, const 
 MDBX_INTERNAL int osal_closefile(mdbx_filehandle_t fd);
 MDBX_INTERNAL int osal_removefile(const pathchar_t *pathname);
 MDBX_INTERNAL int osal_removedirectory(const pathchar_t *pathname);
+MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_pathname_absent_error(int err);
+MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_sharing_violation_error(int err);
 MDBX_INTERNAL int osal_is_pipe(mdbx_filehandle_t fd);
 MDBX_INTERNAL int osal_lockfile(mdbx_filehandle_t fd, bool wait);
 
@@ -1656,10 +1929,67 @@ MDBX_INTERNAL int osal_lockfile(mdbx_filehandle_t fd, bool wait);
 MDBX_INTERNAL int osal_mmap(const int flags, osal_mmap_t *map, size_t size, const size_t limit, const unsigned options,
                             const pathchar_t *pathname4logging);
 MDBX_INTERNAL void osal_munmap(osal_mmap_t *map);
-#define MDBX_MRESIZE_MAY_MOVE 0x00000100
-#define MDBX_MRESIZE_MAY_UNMAP 0x00000200
+/* The read-write alias view: a second view of the same file mapping object (the same section on
+ * Windows, the same file on POSIX), covering the first `view_bytes`. On Windows `fixed_base` is
+ * the exact address the view is mapped at (the reattach after an un-map/remap, which must keep
+ * the address for a writer frozen mid-store); on POSIX it is a pure hint (nothing reattaches
+ * there, and the hint keeps the view out of the main mapping's growth room - the POSIX mremap
+ * in place requires the range above the main mapping free). The views of one file mapping object
+ * backed by the same file are coherent (MS Learn, CreateFileMapping), so the stores through the
+ * alias are immediately visible to the readers of the main mapping. */
+MDBX_INTERNAL int osal_alias_map(const osal_mmap_t *map, size_t view_bytes, void *fixed_base, void **result_base);
+/* Releases a read-write alias view: `view_length` is the view's ACTUAL mapped length (the
+ * caller's truth, not the environment's - the unmap must work before any length is stored),
+ * `span_bytes` is the whole reservation to release when the view lives in a pre-held slot
+ * (0 = the shape's own span around the view, see osal_alias_span_bytes(); on POSIX a slot's
+ * bare reservation beyond the view goes with it, on Windows the slot's MEM_RESERVE was already
+ * released before the view was placed and is not touched here). */
+MDBX_INTERNAL int osal_alias_unmap(void *base, size_t view_length, size_t span_bytes, bool guarded);
+/* Places the alias view into a span pre-reserved by osal_address_hold() (the caller sized it
+ * the guarded or the plain shape, see osal_alias_span_bytes()): POSIX maps the view into the held
+ * reservation with MAP_FIXED (no release-remap, no race - the own-reservation pattern; the
+ * guarded shape keeps its PROT_NONE flanks); Windows releases the MEM_RESERVE span first (a
+ * section view cannot map inside a reservation) and then places the view (and the flanks, when
+ * guarded) at that address. A base-less reservation carries no documented placement (the
+ * below-the-main-mapping landing is the caller's design assumption), so the caller re-checks
+ * where the view landed and rejects a placement at or above the main mapping's base.
+ * view_bytes is the UPPER bound of the placed view: POSIX maps it as-is and relies on the
+ * caller's clamp to the file/section size, while Windows clamps it against the section
+ * internally; the ACTUAL placed length comes back through placed_bytes. slot_span_bytes is the
+ * whole pre-held reservation (the caller's sizing, the guarded or the plain shape), which the
+ * callee cannot derive from the clamped view_bytes and so takes explicitly - on POSIX the clamp
+ * may leave a bare-reservation tail inside the slot, and it is the whole slot that every failure
+ * path must release. The callee releases the whole slot on every failure and zeroes
+ * result_base/placed_bytes. */
+MDBX_INTERNAL int osal_alias_place_preheld(const osal_mmap_t *map, size_t view_bytes, size_t slot_span_bytes,
+                                           void *preheld, bool guarded, void **result_base, size_t *placed_bytes);
+/* The guarded span `[guard | view | guard]` placed at the hint's address: on POSIX one anonymous
+ * PROT_NONE reservation with the file view MAP_FIXED inside it, on Windows two flanking
+ * PAGE_NOACCESS reservations with the view mapped exactly between them (a section view cannot
+ * map inside a MEM_RESERVE range). Exists in every build: the MDBX_META_RW_GUARD option only
+ * decides whether it is used (a compile-time constant, an off build never calls it); a failed
+ * placement is reported and the caller may retry another hint or fall back to the plain
+ * osal_alias_map(). */
+MDBX_INTERNAL int osal_alias_guard_map(const osal_mmap_t *map, size_t view_bytes, uintptr_t hint, void **result_base);
+/* The guard span's flanks: inaccessible pages placed around the alias view by the
+ * MDBX_META_RW_GUARD builds, to trap a stray write beyond the view. */
+#define META_RW_ALIAS_GUARD_BYTES (256 * 1024)
+/* The whole span a guarded shape occupies around its view: the two flanks plus the view. */
+MDBX_MAYBE_UNUSED static inline size_t osal_alias_span_bytes(size_t view_bytes, bool guarded) {
+  return guarded ? 2 * (size_t)META_RW_ALIAS_GUARD_BYTES + view_bytes : view_bytes;
+}
+/* Reserves an address range of inaccessible pages: a non-zero `hint` requests the exact
+ * placement (reported through `held_base`), zero lets the system choose a free region. No
+ * placement is documented for a base-less reservation; the below-the-main-mapping landing of
+ * dxb_setup()'s slot is the caller's design assumption, which the caller verifies after the
+ * place. osal_address_release() frees it. */
+MDBX_INTERNAL int osal_address_hold(uintptr_t hint, size_t bytes, void **held_base);
+MDBX_INTERNAL int osal_address_release(void *base, size_t bytes);
+#define MDBX_MRESIZE_MAY_MOVE txn_mapmove_allowed
+#define MDBX_MRESIZE_MAY_UNMAP txn_unmap_allowed
+#define MDBX_MRESIZE_MAY_SHRINK txn_shrink_allowed
 MDBX_INTERNAL int osal_mresize(const int flags, osal_mmap_t *map, size_t size, size_t limit);
-#if defined(_WIN32) || defined(_WIN64)
+#if IS_WINDOWS
 typedef struct {
   unsigned limit, count;
   HANDLE handles[31];
@@ -1703,10 +2033,7 @@ MDBX_NORETURN MDBX_INTERNAL void osal_panic(const char *msg, const char *func, u
 MDBX_INTERNAL void osal_ctor(void);
 MDBX_INTERNAL void osal_dtor(void);
 
-#if defined(_WIN32) || defined(_WIN64)
-MDBX_INTERNAL int osal_mb2w(const char *const src, wchar_t **const pdst);
-#endif /* Windows */
-
+MDBX_INTERNAL bin128_t osal_bootid(void);
 MDBX_INTERNAL bin128_t osal_guid(const MDBX_env *);
 
 MDBX_INTERNAL bool osal_safe_peek_int32(const void *ptr, int32_t *dest);
@@ -1793,6 +2120,30 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_ENV_CHECKPID_CONFIG MDBX_STRINGIFY(MDBX_ENV_CHECKPID)
 #endif /* MDBX_ENV_CHECKPID */
 
+/** The target architecture provides the TSO (Total Store Ordering) memory model: x86 and SPARC do,
+ * most others (arm64, riscv, ppc, mips) are weaker. Today this option no longer affects the engine's
+ * code paths: since the stepped write of the meta (issues
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/710 and
+ * https://github.com/Mithril-mine/libmdbx/issues/380) the commit discipline is the same on every
+ * architecture, and the option remains only as the build-info report item of `mdbx_build.options`.
+ * Its removal is the owner's decision.
+ */
+#ifndef MDBX_ARCH_TSO
+#if defined(__ia32__) || defined(__amd64__) || defined(__sparc__) || defined(__sparc64__)
+/* x86, x86-64 and SPARC (32/64) provide the TSO memory model */
+#define MDBX_ARCH_TSO 1
+#else
+#define MDBX_ARCH_TSO 0
+#endif
+/** The build-info report item of the MDBX_ARCH_TSO option: "AUTO=N" when resolved
+ * by the autodetection, "N" when set explicitly by the user. */
+#define MDBX_ARCH_TSO_CONFIG "AUTO=" MDBX_STRINGIFY(MDBX_ARCH_TSO)
+#elif !(MDBX_ARCH_TSO == 0 || MDBX_ARCH_TSO == 1)
+#error MDBX_ARCH_TSO must be defined as 0 or 1
+#else
+#define MDBX_ARCH_TSO_CONFIG MDBX_STRINGIFY(MDBX_ARCH_TSO)
+#endif /* MDBX_ARCH_TSO */
+
 /** Controls checking transaction owner thread against misuse transactions from
  * other threads. */
 #ifndef MDBX_TXN_CHECKOWNER
@@ -1817,13 +2168,6 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #else
 #define MDBX_TRUST_RTC_CONFIG MDBX_STRINGIFY(MDBX_TRUST_RTC)
 #endif /* MDBX_TRUST_RTC */
-
-/** Controls online database auto-compactification during write-transactions. */
-#ifndef MDBX_ENABLE_REFUND
-#define MDBX_ENABLE_REFUND 1
-#elif !(MDBX_ENABLE_REFUND == 0 || MDBX_ENABLE_REFUND == 1)
-#error MDBX_ENABLE_REFUND must be defined as 0 or 1
-#endif /* MDBX_ENABLE_REFUND */
 
 /** Controls profiling of GC search and updates. */
 #ifndef MDBX_ENABLE_PROFGC
@@ -1867,12 +2211,39 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #error MDBX_ENABLE_BIGFOOT must be defined as 0 or 1
 #endif /* MDBX_ENABLE_BIGFOOT */
 
-/** Enables fast deletion by whole b-tree branches feature. */
-#ifndef MDBX_ENABLE_BUNCHES_REMOVAL
-#define MDBX_ENABLE_BUNCHES_REMOVAL 1
-#elif !(MDBX_ENABLE_BUNCHES_REMOVAL == 0 || MDBX_ENABLE_BUNCHES_REMOVAL == 1)
-#error MDBX_ENABLE_BUNCHES_REMOVAL must be MDBX_ENABLE_BUNCHES_REMOVAL as 0 or 1
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
+/** Commits the metas of a writable non-WRITEMAP environment through a read-write alias of the
+ * meta-pages region: an extra mapping of the same file's first NUM_METAS pages, through which
+ * the commit makes its direct ordered stores (the L6 protocol of `meta_update_begin/-end`),
+ * with one idempotent `pwrite()` carrying only the durability. This saves one buffered
+ * `pwrite()` of a meta page against the option-off two-write draft-then-commit protocol (a
+ * write-through one on the Windows exclusive fastpath); the synchronous durability step (the
+ * dsync identity write or the fdatasync tail) stays in both transports. The price: the process
+ * then holds a WRITABLE view of the metas outside the main mapping, so the wild-write
+ * protection is lost - a stray store through a stale decoded pointer damages the metas (the
+ * guarded span of \ref MDBX_META_RW_GUARD traps only writes beyond the alias view, not
+ * through it); a failed reattach of the alias around a remap/resize (or a failed re-placement
+ * after the main mapping's move) retires the alias with an ERROR logged - the environment
+ * degrades to the two-write `pwrite()` transport and keeps working - and an alias the system
+ * placed may cap further mapsize raises with a repeatable MDBX_UNABLE_EXTEND_MAPSIZE. On by
+ * default, i.e. the alias transport is the default behavior and the option-off build runs the
+ * master's temporary two-write `pwrite()` protocol; see the `meta-rw-alias` lemma of
+ * docs/engineering/libmdbx-invariants.md. */
+#ifndef MDBX_META_RW_ALIAS
+#define MDBX_META_RW_ALIAS 1
+#elif !(MDBX_META_RW_ALIAS == 0 || MDBX_META_RW_ALIAS == 1)
+#error MDBX_META_RW_ALIAS must be defined as 0 or 1
+#endif /* MDBX_META_RW_ALIAS */
+
+/** Places the read-write alias of the meta pages (the commit without MDBX_WRITEMAP) inside a
+ * guarded span `[guard | view | guard]` of inaccessible pages, to trap a stray write beyond the
+ * alias view or a use of a stale decoded pointer. A debugging aid, on by default: the span
+ * reserves extra address space around every such environment's alias, which exists only under
+ * \ref MDBX_META_RW_ALIAS (without it the option has nothing to guard and is pinned off). */
+#ifndef MDBX_META_RW_GUARD
+#define MDBX_META_RW_GUARD 1
+#elif !(MDBX_META_RW_GUARD == 0 || MDBX_META_RW_GUARD == 1)
+#error MDBX_META_RW_GUARD must be defined as 0 or 1
+#endif /* MDBX_META_RW_GUARD */
 
 /** Disable some checks to reduce an overhead and detection probability of
  * database corruption to a values closer to the LMDB. */
@@ -1882,24 +2253,29 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #error MDBX_DISABLE_VALIDATION must be defined as 0 or 1
 #endif /* MDBX_DISABLE_VALIDATION */
 
+/** Controls pre-allocation of page number lists (PNL) for the radix sort. */
 #ifndef MDBX_PNL_PREALLOC_FOR_RADIXSORT
 #define MDBX_PNL_PREALLOC_FOR_RADIXSORT 1
 #elif !(MDBX_PNL_PREALLOC_FOR_RADIXSORT == 0 || MDBX_PNL_PREALLOC_FOR_RADIXSORT == 1)
 #error MDBX_PNL_PREALLOC_FOR_RADIXSORT must be defined as 0 or 1
 #endif /* MDBX_PNL_PREALLOC_FOR_RADIXSORT */
 
+/** Controls pre-allocation of dirty page lists (DPL) for the radix sort. */
 #ifndef MDBX_DPL_PREALLOC_FOR_RADIXSORT
 #define MDBX_DPL_PREALLOC_FOR_RADIXSORT 1
 #elif !(MDBX_DPL_PREALLOC_FOR_RADIXSORT == 0 || MDBX_DPL_PREALLOC_FOR_RADIXSORT == 1)
 #error MDBX_DPL_PREALLOC_FOR_RADIXSORT must be defined as 0 or 1
 #endif /* MDBX_DPL_PREALLOC_FOR_RADIXSORT */
 
+/** Controls pre-allocation of dirty multi-page lists (DML) for the radix sort. */
 #ifndef MDBX_DML_PREALLOC_FOR_RADIXSORT
 #define MDBX_DML_PREALLOC_FOR_RADIXSORT 1
 #elif !(MDBX_DML_PREALLOC_FOR_RADIXSORT == 0 || MDBX_DML_PREALLOC_FOR_RADIXSORT == 1)
 #error MDBX_DML_PREALLOC_FOR_RADIXSORT must be defined as 0 or 1
 #endif /* MDBX_DML_PREALLOC_FOR_RADIXSORT */
 
+/** Controls the DPL-cache size in pages; the reasonable default depends
+ * on the target architecture. */
 #ifndef MDBX_DPL_CACHE_NPAGES
 #if MDBX_WORDBITS >= 64
 #define MDBX_DPL_CACHE_NPAGES 1
@@ -1931,6 +2307,30 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #elif !(MDBX_AVOID_MSYNC == 0 || MDBX_AVOID_MSYNC == 1)
 #error MDBX_AVOID_MSYNC must be defined as 0 or 1
 #endif /* MDBX_AVOID_MSYNC */
+
+/** Controls whether `MDBX_EXCLUSIVE` on Windows keeps the normal (fast) durable
+ * i/o path: the data-file handles are opened shareable and exclusivity is
+ * enforced by constant byte-range locks (meta region via `fd4meta`, body via
+ * `fd4data`) held for the whole env lifetime, plus the unshareable lock-file.
+ *
+ * 0/OFF = Historical behavior: the data file is opened with ShareMode == 0 and
+ * the overlapped write-through / dsync handles are not opened at all, so an
+ * exclusive durable env commits through lazy writes + the per-commit flush
+ * (the granular osal_fsync(); its historical FlushFileBuffers() shape was ~2x
+ * slower, see https://github.com/Mithril-mine/libmdbx-devel/issues/179).
+ *
+ * 1/ON = The exclusive env uses the very same i/o path as a non-exclusive one.
+ * Ignored on non-Windows platforms (POSIX exclusive never switched the path)
+ * and under Wine (incomplete LockFileEx emulation falls back to ShareMode=0). */
+#ifndef MDBX_ENABLE_EXCLUSIVE_FASTPATH
+#if IS_WINDOWS
+#define MDBX_ENABLE_EXCLUSIVE_FASTPATH 1
+#else
+#define MDBX_ENABLE_EXCLUSIVE_FASTPATH 0
+#endif
+#elif !(MDBX_ENABLE_EXCLUSIVE_FASTPATH == 0 || MDBX_ENABLE_EXCLUSIVE_FASTPATH == 1)
+#error MDBX_ENABLE_EXCLUSIVE_FASTPATH must be defined as 0 or 1
+#endif /* MDBX_ENABLE_EXCLUSIVE_FASTPATH */
 
 /** Controls a supporting sparse sets of DBI-handles to reduce transaction startup and processing overhead. */
 #ifndef MDBX_ENABLE_DBI_SPARSE
@@ -2010,6 +2410,26 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #ifndef MDBX_HAVE_C11ATOMICS
 #endif /* MDBX_HAVE_C11ATOMICS */
 
+/** MDBX_CHECK_MEMZEROLEN controls guards for mem(...)-family calls with a
+ * possibly-zero length: ASAN/UBSAN/MEMCHECK tools treat such calls as UB,
+ * while the actual platforms handle the zero-length case internally. The raw-UBSan probe is a
+ * Clang/GCC 14+ builtin — see the MDBX_UNALIGNED_OK ladder comment and
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/1053; older GCC requires ENABLE_UBSAN. */
+#ifndef MDBX_CHECK_MEMZEROLEN
+#if defined(ENABLE_MEMCHECK) || defined(ENABLE_UBSAN) || defined(ENABLE_ASAN) || defined(__SANITIZE_ADDRESS__) ||      \
+    defined(__SANITIZE_UNDEFINED__) || __has_feature(undefined_behavior_sanitizer)
+#define MDBX_CHECK_MEMZEROLEN 1
+#elif defined(__GLIBC__) || defined(_MSC_VER) || defined(__MINGW__) || defined(__ANDROID_API__) ||                     \
+    defined(__APPLE__) || defined(_DARWIN_C_SOURCE) || defined(__FreeBSD__) || defined(__NetBSD__) ||                  \
+    defined(__OpenBSD__) || defined(__BSD__)
+#define MDBX_CHECK_MEMZEROLEN 0
+#else
+#define MDBX_CHECK_MEMZEROLEN 1
+#endif
+#elif !(MDBX_CHECK_MEMZEROLEN == 0 || MDBX_CHECK_MEMZEROLEN == 1)
+#error MDBX_CHECK_MEMZEROLEN must be defined as 0 or 1
+#endif /* MDBX_CHECK_MEMZEROLEN */
+
 /** If defined then enables use the GCC's `__builtin_cpu_supports()`
  * for runtime dispatching depending on the CPU's capabilities.
  * \note Defining `MDBX_HAVE_BUILTIN_CPU_SUPPORTS` to `0` should avoided unless
@@ -2088,16 +2508,82 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 /** POSIX-2008 Robust Mutexes for \ref MDBX_LOCKING */
 #define MDBX_LOCKING_POSIX2008 2008
 
+/** Futex-like wait-on-address robust mutexes: the lock
+ * word carries the holder's generation (a per-process stamp and the pid), a
+ * waiter waits with a timeout, probes the liveness of a foreign owner and
+ * steals the lock from a dead one. The generic mechanics are OS-agnostic
+ * (src/lck-futex.c), each OS is bound through the osal wait-on-address
+ * primitives (src/osal/posix/osal-futex.c); currently only macOS 14.4+
+ * (os_sync_wait_on_address) is bound.
+ *
+ * With this locking a call that waits for the write-transaction lock or for
+ * the lock of the reader table (a read transaction takes the latter as well)
+ * may answer \ref MDBX_BUSY in borderline situations. Such an answer is not
+ * a failure of the environment: the environment stays usable and the next
+ * attempt proceeds - a retry is the remedy.
+ * - A blocking take (a transaction started without \ref MDBX_TXN_TRY, and
+ *   every other call that returns the outcome of a wait for one of these
+ *   locks) answers \ref MDBX_BUSY when the liveness probe of a foreign
+ *   holder fails three times in a row, or when the wait primitive fails
+ *   three times in a row and the last failure is a transient one (the host
+ *   is short of memory); every such failure is logged.
+ * - A non-blocking take (\ref MDBX_TXN_TRY, \ref mdbx_txn_lock() with
+ *   `dont_wait=true`, and the rest) answers \ref MDBX_BUSY at the first
+ *   failure of the liveness probe or of the wait primitive of its
+ *   confirmation pause: it does not wait behind a holder whose liveness it
+ *   could not establish. Such a take pauses only to confirm that a holder
+ *   of another process is dead before taking its lock over, and the pause
+ *   is about 10 milliseconds.
+ *
+ * One of the methods of \ref MDBX_LOCKING */
+#define MDBX_LOCKING_FUTEX 6
+
+/* The MDBX_LOCKING_FUTEX flavor is bound through the osal wait-on-address
+ * primitives, and so far only the macOS binding exists: an explicit request
+ * for it is refused for any other OS/SDK at preprocessing time - Windows
+ * included, whose leg below would otherwise redefine the choice quietly -
+ * rather than failing obscurely at the open. Only a request is checked here:
+ * the auto-selection below never asks for the flavor elsewhere. */
+#if defined(MDBX_LOCKING) && MDBX_LOCKING == MDBX_LOCKING_FUTEX
+#if !defined(__APPLE__) || !__has_include(<os/os_sync_wait_on_address.h>)
+#error                                                                                                                 \
+    "The MDBX_LOCKING_FUTEX (wait-on-address) locking has no binding for this OS/SDK yet, see src/osal/posix/osal-futex.c"
+#endif
+#endif /* MDBX_LOCKING_FUTEX binding availability */
+
 /** Advanced: Choices the locking implementation (autodetection by default). */
 #if IS_WINDOWS
 #define MDBX_LOCKING MDBX_LOCKING_WIN32FILES
 #else
 #ifndef MDBX_LOCKING
-#if defined(_POSIX_THREAD_PROCESS_SHARED) && _POSIX_THREAD_PROCESS_SHARED >= 200112L && !defined(__FreeBSD__)
-
+#if defined(_POSIX_THREAD_PROCESS_SHARED) && _POSIX_THREAD_PROCESS_SHARED >= 200112L
+#if !defined(__FreeBSD__)
 /* Some platforms define the EOWNERDEAD error code even though they
- * don't support Robust Mutexes. If doubt compile with -MDBX_LOCKING=2001. */
-#if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
+ * don't support Robust Mutexes. Without robust mutexes there is no
+ * recovery from a dead lock owner: a crashed writer strands the
+ * write-lock for all other processes, and a non-robust PI mutex even
+ * makes glibc abort or hang for its new waiters. Therefore the System
+ * V semaphores are preferred as the fallback: SEM_UNDO releases them
+ * on a process death and the owner's pid stays detectable in the lock
+ * word. The POSIX-2001 mutexes remain available opt-in, for the setups
+ * where the System V IPC is unusable, but they provide no dead-writer
+ * recovery (see the textbook's "Lock Implementations" and https://github.com/Mithril-mine/libmdbx-devel/issues/565). */
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&                                                          \
+    __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 140400 && __has_include(<os/os_sync_wait_on_address.h>)
+/* Darwin provides no PTHREAD_MUTEX_ROBUST at all, so the robust behavior is
+ * built by the MDBX_LOCKING_FUTEX flavor itself on top of the kernel's
+ * futex-like wait-on-address primitive (macOS 14.4 and later; the shared
+ * mode works across the processes over the shared lck-file mapping). The
+ * auto-selection engages only for the builds targeting macOS 14.4 or
+ * newer (the deployment target, not the SDK version): a build with an
+ * older target keeps the System V locking and runs on the older hosts,
+ * while a 14.4+-targeted one is guaranteed the kernel support at runtime.
+ * The compiler defines __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ for the
+ * macOS targets only, so the other Apple targets (iOS, tvOS, watchOS, where
+ * the primitive has its own availability ages) keep their previous choice.
+ * See src/lck-futex.c and src/osal/posix/osal-futex.c. */
+#define MDBX_LOCKING MDBX_LOCKING_FUTEX
+#elif defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                \
     ((defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) && _POSIX_THREAD_ROBUST_PRIO_INHERIT > 0) ||                          \
      (defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) && _POSIX_THREAD_ROBUST_PRIO_PROTECT > 0) ||                          \
      defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP)) &&                                             \
@@ -2105,9 +2591,34 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
     !defined(__OHOS__) /* Harmony OS doesn't support robust mutexes at the end of 2025 */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX2008
 #else
+/* Bionic declares the System V semaphore functions only since the API
+ * level 26, so below it the SYSV fallback is unbuildable and the
+ * POSIX-2001 process-shared mutexes are the only choice (without the
+ * dead-owner recovery, see https://github.com/Mithril-mine/libmdbx-devel/issues/565). */
+#if !defined(__ANDROID_API__) || __ANDROID_API__ >= 26
+#define MDBX_LOCKING MDBX_LOCKING_SYSV
+#else
 #define MDBX_LOCKING MDBX_LOCKING_POSIX2001
 #endif
+#endif
+#else /* FreeBSD: the __GLIBC_PREREQ() macro is unavailable there, so the robust check is separate. */
+/* The process-shared robust mutexes are supported since 11.0 (2016): the kernel
+ * maintains the per-thread umtx robust lists and performs the dead-owner recovery
+ * in the shared memory by itself. Without the robust attribute the mutexes hang
+ * forever on a dead owner, so SysV is the only safe fallback. */
+#if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
+    (defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) || defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) ||                       \
+     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP))
+#define MDBX_LOCKING MDBX_LOCKING_POSIX2008
+#else
+#define MDBX_LOCKING MDBX_LOCKING_SYSV
+#endif
+#endif
 #elif defined(__sun) || defined(__SVR4) || defined(__svr4__) || defined(__HAIKU__)
+/* POSIX shared anonymous semaphores (POSIX1988) cannot detect a dead lock owner,
+ * while System V IPC (SysV) can: SEM_UNDO releases the semaphore and the owner's
+ * pid stays in the lock word. Solaris/SVR4 and Haiku keep POSIX1988 as before,
+ * so their lock-file format does not change. */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX1988
 #else
 #define MDBX_LOCKING MDBX_LOCKING_SYSV
@@ -2116,6 +2627,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #else
 #define MDBX_LOCKING_CONFIG MDBX_STRINGIFY(MDBX_LOCKING)
 #endif /* MDBX_LOCKING */
+
 #endif /* !Windows */
 
 /** Advanced: Using POSIX OFD-locks (autodetection by default). */
@@ -2133,6 +2645,12 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #else
 #define MDBX_USE_OFDLOCKS_CONFIG MDBX_STRINGIFY(MDBX_USE_OFDLOCKS)
 #endif /* MDBX_USE_OFDLOCKS */
+
+/** Advanced: Using own collision-resistant key derivation for the System V IPC
+ * locking instead of the system ftok(); default OFF keeps the system behavior. */
+#ifndef MDBX_AVOID_FTOK
+#define MDBX_AVOID_FTOK 0
+#endif
 
 /** Advanced: Using sendfile() syscall (autodetection by default). */
 #ifndef MDBX_USE_SENDFILE
@@ -2173,6 +2691,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_USE_FALLOCATE_CONFIG MDBX_STRINGIFY(MDBX_USE_FALLOCATE)
 #endif /* MDBX_USE_FALLOCATE */
 
+/** Controls using 128-bit accumulators for internal histograms, which is
+ * reasonable on 64-bit architectures. */
 #ifndef MDBX_HISTOGRAM_USING_128BIT
 #if MDBX_WORDBITS >= 64
 #define MDBX_HISTOGRAM_USING_128BIT 1
@@ -2185,16 +2705,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 
 //------------------------------------------------------------------------------
 
-#ifndef MDBX_CPU_WRITEBACK_INCOHERENT
-#if defined(__ia32__) || defined(__e2k__) || defined(__hppa) || defined(__hppa__) || defined(DOXYGEN)
-#define MDBX_CPU_WRITEBACK_INCOHERENT 0
-#else
-#define MDBX_CPU_WRITEBACK_INCOHERENT 1
-#endif
-#elif !(MDBX_CPU_WRITEBACK_INCOHERENT == 0 || MDBX_CPU_WRITEBACK_INCOHERENT == 1)
-#error MDBX_CPU_WRITEBACK_INCOHERENT must be defined as 0 or 1
-#endif /* MDBX_CPU_WRITEBACK_INCOHERENT */
-
+/** Indicates that writes to the memory-mapped region are not coherent with
+ * the file, i.e. an explicit sync is required; known only on OpenBSD. */
 #ifndef MDBX_MMAP_INCOHERENT_FILE_WRITE
 #ifdef __OpenBSD__
 #define MDBX_MMAP_INCOHERENT_FILE_WRITE 1
@@ -2205,6 +2717,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #error MDBX_MMAP_INCOHERENT_FILE_WRITE must be defined as 0 or 1
 #endif /* MDBX_MMAP_INCOHERENT_FILE_WRITE */
 
+/** Indicates that the CPU data-cache is not coherent with the memory-mapped
+ * region, i.e. an explicit cache management is required; known only on MIPS. */
 #ifndef MDBX_MMAP_INCOHERENT_CPU_CACHE
 #if defined(__mips) || defined(__mips__) || defined(__mips64) || defined(__mips64__) || defined(_M_MRX000) ||          \
     defined(_MIPS_) || defined(__MWERKS__) || defined(__sgi)
@@ -2231,6 +2745,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #error MDBX_MMAP_NEEDS_JOLT must be defined as 0 or 1
 #endif /* MDBX_MMAP_NEEDS_JOLT */
 
+/** Indicates availability of 64-bit atomic operations; the reasonable default
+ * depends on the target architecture. */
 #ifndef MDBX_64BIT_ATOMIC
 #if MDBX_WORDBITS >= 64 || defined(DOXYGEN)
 #define MDBX_64BIT_ATOMIC 1
@@ -2244,6 +2760,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_64BIT_ATOMIC_CONFIG MDBX_STRINGIFY(MDBX_64BIT_ATOMIC)
 #endif /* MDBX_64BIT_ATOMIC */
 
+/** Indicates availability of the 64-bit compare-and-swap operation; the
+ * reasonable default depends on the target toolchain. */
 #ifndef MDBX_64BIT_CAS
 #if defined(__GCC_ATOMIC_LLONG_LOCK_FREE)
 #if __GCC_ATOMIC_LLONG_LOCK_FREE > 1
@@ -2275,8 +2793,21 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_64BIT_CAS_CONFIG MDBX_STRINGIFY(MDBX_64BIT_CAS)
 #endif /* MDBX_64BIT_CAS */
 
+/** Controls allowing of unaligned access; the value is the maximum size
+ * in bytes of a word that could be accessed unaligned. */
 #ifndef MDBX_UNALIGNED_OK
-#if defined(__ALIGNED__) || defined(__SANITIZE_UNDEFINED__) || defined(ENABLE_UBSAN)
+/* Sanitizer builds must take the aligned access forms: the deliberate unaligned widening
+ * of the 64-bit meta-page fields (the on-disk format puts them at offsets 4 modulo 8, since
+ * PAGEHDRSZ is 20 and meta_t cannot be 8-aligned without a format change) is tolerated by
+ * the platforms but reported by UBSan. Modern GCC and Clang do not define
+ * __SANITIZE_UNDEFINED__, so raw -fsanitize=undefined builds are detected by the
+ * __has_feature() probe, safe everywhere owing to the preface.h stub. The probe is a
+ * builtin on Clang and GCC 14+ only: older GCC (mingw gcc 13 included) stubs it to 0,
+ * such builds are not covered by the detection and require ENABLE_UBSAN; the
+ * ENABLE_UBSAN define serves the CMake/make forms and any sanitizer flavor the probe
+ * does not see. See https://github.com/Mithril-mine/libmdbx-devel/issues/1053 */
+#if defined(__ALIGNED__) || defined(__SANITIZE_UNDEFINED__) || defined(ENABLE_UBSAN) ||                                \
+    __has_feature(undefined_behavior_sanitizer)
 #define MDBX_UNALIGNED_OK 0 /* no unaligned access allowed */
 #elif defined(__ARM_FEATURE_UNALIGNED)
 #define MDBX_UNALIGNED_OK 4 /* ok unaligned for 32-bit words */
@@ -2300,6 +2831,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_UNALIGNED_OK 32 /* any unaligned access allowed */
 #endif                       /* MDBX_UNALIGNED_OK */
 
+/** The size of a CPU cache line in bytes, used for padding and aligning. */
 #ifndef MDBX_CACHELINE_SIZE
 #if defined(SYSTEM_CACHE_ALIGNMENT_SIZE)
 #define MDBX_CACHELINE_SIZE SYSTEM_CACHE_ALIGNMENT_SIZE
@@ -2310,7 +2842,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #endif
 #endif /* MDBX_CACHELINE_SIZE */
 
-/* Max length of iov-vector passed to writev() call, used for auxiliary writes */
+/** Max length of iov-vector passed to writev() call, used for auxiliary writes. */
 #ifndef MDBX_AUXILARY_IOV_MAX
 #define MDBX_AUXILARY_IOV_MAX 64
 #endif
@@ -2319,7 +2851,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_AUXILARY_IOV_MAX IOV_MAX
 #endif /* MDBX_AUXILARY_IOV_MAX */
 
-/* An extra/custom information provided during library build */
+/** An extra/custom information provided during library build. */
 #ifndef MDBX_BUILD_METADATA
 #define MDBX_BUILD_METADATA ""
 #endif /* MDBX_BUILD_METADATA */
@@ -2385,7 +2917,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #else
 #define MDBX_CHECKING MDBX_DEBUG
 #endif
-#elif MDBX_CHECKING < -1 || MDBX_DEBUG > 3
+#elif MDBX_CHECKING < -1 || MDBX_CHECKING > 3
 #error "The MDBX_CHECKING must be defined to -1, 0, 1, 2 or 3"
 #endif /* MDBX_CHECKING */
 
@@ -2411,9 +2943,6 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #ifndef MDBX_DEBUG_GCU
 #define MDBX_DEBUG_GCU 0
 #endif /* MDBX_DEBUG_GCU */
-
-/* Since 2026-04-01 alternatives to MDBX_PNL_ASCENDING = 0 are no longer supported. */
-#define MDBX_PNL_ASCENDING 0
 
 #endif /* DOXYGEN */
 
@@ -2538,6 +3067,33 @@ typedef union {
 #endif /* __cplusplus */
 } mdbx_atomic_uint64_t;
 
+/* Word-size atomic, i.e. 32-bit on 32-bit platforms and 64-bit on 64-bit ones.
+ * Derived from size_t so it naturally follows the address-space width: the
+ * probe-bus counters and the shared clc slot length constraints only need to
+ * track values bounded by the address space / DB geometry, and avoiding a
+ * 64-bit RMW on 32-bit platforms keeps the access cheap. */
+typedef union {
+  volatile size_t weak;
+#if defined(__cplusplus)
+  std::atomic<size_t> c11a;
+#elif defined(MDBX_HAVE_C11ATOMICS)
+  volatile _Atomic size_t c11a;
+#endif /* MDBX_HAVE_C11ATOMICS */
+} mdbx_atomic_size_t;
+
+/* Pointer-width atomic, holds a pointer as uintptr_t rather than size_t: a
+ * memory model may size pointers wider than size_t, so the atomically
+ * accessed pointer fields - the search-method pointers of the shared clc
+ * slots - use this variant. */
+typedef union {
+  volatile uintptr_t weak;
+#if defined(__cplusplus)
+  std::atomic<uintptr_t> c11a;
+#elif defined(MDBX_HAVE_C11ATOMICS)
+  volatile _Atomic uintptr_t c11a;
+#endif /* MDBX_HAVE_C11ATOMICS */
+} mdbx_atomic_uintptr_t;
+
 #ifdef MDBX_HAVE_C11ATOMICS
 
 /* Crutches for C11 atomic compiler's bugs */
@@ -2564,6 +3120,10 @@ typedef union {
   (((fence) == mo_Relaxed)          ? memory_order_relaxed                                                             \
    : ((fence) == mo_AcquireRelease) ? memory_order_acquire                                                             \
                                     : memory_order_seq_cst)
+#define mo_c11_rmw(fence)                                                                                              \
+  (((fence) == mo_Relaxed)          ? memory_order_relaxed                                                             \
+   : ((fence) == mo_AcquireRelease) ? memory_order_acq_rel                                                             \
+                                    : memory_order_seq_cst)
 
 #endif /* MDBX_HAVE_C11ATOMICS */
 
@@ -2579,8 +3139,12 @@ typedef union {
 /* FROZEN: The version number for a database's datafile format. */
 #define MDBX_DATA_VERSION 3
 
-#define MDBX_DATA_MAGIC ((MDBX_MAGIC << 8) + MDBX_PNL_ASCENDING * 64 + MDBX_DATA_VERSION)
-#define MDBX_DATA_MAGIC_LEGACY_COMPAT ((MDBX_MAGIC << 8) + MDBX_PNL_ASCENDING * 64 + 2)
+/* FROZEN: the magic encodes the datafile layout generation. The ascending
+ * PNL order used to contribute its own flag (scaled by 64), which has been
+ * fixed to zero (descending) since 2026-04-01 - the formula below yields
+ * the very same values as before. */
+#define MDBX_DATA_MAGIC ((MDBX_MAGIC << 8) + MDBX_DATA_VERSION)
+#define MDBX_DATA_MAGIC_LEGACY_COMPAT ((MDBX_MAGIC << 8) + 2)
 #define MDBX_DATA_MAGIC_LEGACY_DEVEL ((MDBX_MAGIC << 8) + 255)
 
 /* handle for the DB used to track free pages. */
@@ -2849,7 +3413,20 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool is_subpage(const
 }
 
 /* The version number for a database's lockfile format. */
-#define MDBX_LOCK_VERSION 7
+/* The lockfile format version. Bumped to 8: the bait_uniqueness field was removed from
+ * the region layout after the bait/poke neighbors-check was replaced by the fileid-based
+ * one. */
+#define MDBX_LOCK_VERSION 8
+
+/* The waiters flag of the FUTEX flavor's 64-bit lock word (the flavor's arm
+ * below): the top bit, raised by a waiter that stops waiting without a wake
+ * and cleared by every write that frees the word or takes it over. The
+ * constant is defined for every flavor - it is a part of that flavor's
+ * lock-file format, no other flavor's layout builds on it - so the testing
+ * API's mirror (MDBX_TST_LCK_WAITERS_FLAG of tests/api.h) is pinned against
+ * it on every flavor, without a flavor cut; the flavor's own stamp mask
+ * below keeps deriving from it. */
+#define LCK_FUTEX_WAITERS_FLAG (UINT64_C(1) << 63)
 
 #if MDBX_LOCKING == MDBX_LOCKING_WIN32FILES
 
@@ -2857,7 +3434,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool is_subpage(const
 typedef void osal_ipclock_t;
 #elif MDBX_LOCKING == MDBX_LOCKING_SYSV
 
-#define MDBX_LCK_SIGN UINT32_C(0xF18D)
+#define MDBX_LCK_SIGN UINT32_C(0xF81D)
 typedef mdbx_pid_t osal_ipclock_t;
 
 #elif MDBX_LOCKING == MDBX_LOCKING_POSIX2001 || MDBX_LOCKING == MDBX_LOCKING_POSIX2008
@@ -2869,6 +3446,26 @@ typedef pthread_mutex_t osal_ipclock_t;
 
 #define MDBX_LCK_SIGN UINT32_C(0xFC29)
 typedef sem_t osal_ipclock_t;
+
+#elif MDBX_LOCKING == MDBX_LOCKING_FUTEX
+
+/* The robust mutex is built by libmdbx itself on the osal wait-on-address
+ * primitives: the 64-bit owner word carries the holder's generation - a
+ * per-process stamp and the pid, {stamp31 << 32 | pid32} - and, in its top
+ * bit, the flag that somebody may be waiting for the release; 0 means
+ * unlocked. The flag lives in the word the release replaces, so the release
+ * learns it by its own CAS: one location, no order needed between two. The
+ * stamp discriminates the words of a re-used pid: a word naming our pid with
+ * another generation's stamp is provably a leftover of a dead predecessor.
+ * The generic mechanics live in src/lck-futex.c. */
+#define MDBX_LCK_SIGN UINT32_C(0xF7EE)
+/* The layout of the word: the waiters flag (above) in the top bit, the stamp
+ * of the holder's generation in the 31 bits under it, the pid in the low 32. */
+/* The stamp takes every bit between the flag and the pid. */
+#define LCK_FUTEX_STAMP_MASK (uint32_t)((LCK_FUTEX_WAITERS_FLAG >> 32) - 1)
+typedef struct osal_ipclock {
+  mdbx_atomic_uint64_t owner; /* {waiters:1 | stamp31 << 32 | pid32}, 0 = unlocked */
+} osal_ipclock_t;
 
 #else
 #error "FIXME"
@@ -3057,9 +3654,6 @@ typedef struct shared_lck {
    * Zero means timed auto-sync is disabled. */
   mdbx_atomic_uint64_t autosync_period;
 
-  /* Marker to distinguish uniqueness of DB/CLK. */
-  mdbx_atomic_uint64_t bait_uniqueness;
-
   /* Paired counter of processes that have mlock()ed part of mmapped DB.
    * The (mlcnt[0] - mlcnt[1]) > 0 means at least one process
    * lock at least one page, so therefore madvise() could return EINVAL. */
@@ -3083,6 +3677,8 @@ typedef struct shared_lck {
 #endif /* MDBX_LOCKING > 0 */
 
   atomic_txnid_t cached_oldest_txnid;
+  /* No production reader (only the checking-build assertion in
+   * mvcc_snapshot_oldest_rw()); the field stays for the lck-file format. */
   mdbx_atomic_uint64_t cached_oldest_retired;
 
   /* Timestamp of entering an out-of-sync state. Value is represented in a
@@ -3206,6 +3802,17 @@ static inline unsigned mdbx_running_on_Valgrind(void) {
 #else
   return 0;
 #endif /* ENABLE_MEMCHECK */
+}
+
+/* Whether the process is running under Wine; always false on non-Windows.
+ * Used to fall back to conservative behavior where Wine's Win32 emulation
+ * is incomplete (e.g. LockFileEx byte-range lock semantics). */
+static inline bool mdbx_running_under_Wine(void) {
+#if IS_WINDOWS
+  return globals.running_under_Wine;
+#else
+  return false;
+#endif /* Windows */
 }
 
 #ifndef __Wpedantic_format_voidptr
@@ -3357,6 +3964,18 @@ MDBX_MAYBE_UNUSED static inline const void *env2obj(const MDBX_env *env) { retur
 #define cASSERT1(mc, expr) CHECK1_OBJ(cursor2obj(mc), expr)
 #define cASSERT2(mc, expr) CHECK2_OBJ(cursor2obj(mc), expr)
 
+/* "Deviant-caller" assertions: guard situations that are valid-but-deviant in
+ * the CALLER rather than invariant violations of the engine. In dev/test
+ * builds (MDBX_PROBES) they become controllable probe-sites (see the
+ * probe-bus block below); otherwise they reduce exactly to CHECK0(), i.e. the
+ * historical ASSERT() semantics, so dist/amalgamated builds are unchanged. */
+#ifndef DEV_ASSERT
+#define DEV_ASSERT(expr) CHECK0(expr)
+#endif
+#ifndef DEV_ASSERT_T
+#define DEV_ASSERT_T(tag, expr) CHECK0(expr)
+#endif
+
 /* --------------------------------------------------------------------------------------------------------------- */
 
 #ifndef __cplusplus
@@ -3448,13 +4067,13 @@ MDBX_INTERNAL const char *pagetype_caption(const uint8_t type, char buf4unknown[
 
 MDBX_INTERNAL void log_error(const int err, const char *func, unsigned line);
 
-MDBX_MAYBE_UNUSED static inline int log_if_error(const int err, const char *func, unsigned line) {
+MDBX_MAYBE_UNUSED static inline int handle_rc(const int err, const char *func, unsigned line) {
   if (unlikely(err != MDBX_SUCCESS))
     log_error(err, func, line);
   return err;
 }
 
-#define LOG_IFERR(err) log_if_error((err), __func__, __LINE__)
+#define LOG_IFERR(err) handle_rc((err), __func__, __LINE__)
 
 #endif /* !__cplusplus */
 
@@ -3471,6 +4090,26 @@ MDBX_MAYBE_UNUSED static inline char sanitizer_kind_of_poison(const void *addr, 
   }
   return 0;
 }
+
+/* --------------------------------------------------------------------------------------------------------------- */
+
+/* Non-probe fallbacks: keep amalgamated/dist sources compiling even though the
+ * probe-bus implementation is dev-only (cut off from the amalgamation). These
+ * are zero-cost no-ops unless MDBX_PROBES is defined. */
+#ifndef MPROBE_COLLECT
+#define MPROBE_COLLECT(name, value) ((void)(value))
+#endif
+#ifndef MPROBE_WATCH
+#define MPROBE_WATCH(name, value) ((void)(value))
+#endif
+#ifndef MPROBE_WATCH_IF
+#define MPROBE_WATCH_IF(cond, name, value)                                                                             \
+  do {                                                                                                                 \
+  } while (0)
+#endif
+#ifndef MPROBE_FAULT
+#define MPROBE_FAULT(name, var) ((void)(var))
+#endif
 
 /* Test if the flags f are set in a flag word w. */
 #define F_ISSET(w, f) (((w) & (f)) == (f))
@@ -3552,11 +4191,22 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION static inline size_t ceil_powerof2
   return floor_powerof2(value + granularity - 1, granularity);
 }
 
+MDBX_MAYBE_UNUSED static inline void *memcpy_checklen(void *dst, const void *src, ptrdiff_t bytes) {
+  return (!MDBX_CHECK_MEMZEROLEN || likely(bytes > 0)) ? memcpy(dst, src, bytes) : dst;
+}
+
+MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline int memcmp_checklen(const void *s1, const void *s2,
+                                                                               ptrdiff_t bytes) {
+  return (!MDBX_CHECK_MEMZEROLEN || likely(bytes > 0)) ? memcmp(s1, s2, bytes) : 0;
+}
+
 #ifndef __cplusplus
 
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION MDBX_INTERNAL size_t ceil_log2n(size_t value_uintptr);
 
-MDBX_NOTHROW_CONST_FUNCTION MDBX_INTERNAL uint64_t rrxmrrxmsx_0(uint64_t v);
+MDBX_NOTHROW_CONST_FUNCTION MDBX_INTERNAL uint64_t nasam(uint64_t v);
+MDBX_NOTHROW_CONST_FUNCTION MDBX_INTERNAL uint64_t pelican(uint64_t v);
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION MDBX_INTERNAL uint64_t stir(uint64_t a, uint64_t b);
 
 struct monotime_cache {
   uint64_t value;
@@ -3580,6 +4230,36 @@ typedef struct ratio2digits_buffer {
 MDBX_INTERNAL char *ratio2digits(const uint64_t v, const uint64_t d, ratio2digits_buffer_t *const buffer,
                                  int precision);
 MDBX_INTERNAL char *ratio2percent(uint64_t v, uint64_t d, ratio2digits_buffer_t *buffer);
+
+/* Number of 1-bits in a word (population count, SWAR implementation). */
+MDBX_MAYBE_UNUSED static inline size_t hamming_weight(size_t v) {
+  const size_t m1 = (size_t)UINT64_C(0x5555555555555555);
+  const size_t m2 = (size_t)UINT64_C(0x3333333333333333);
+  const size_t m4 = (size_t)UINT64_C(0x0f0f0f0f0f0f0f0f);
+  const size_t h01 = (size_t)UINT64_C(0x0101010101010101);
+  v -= (v >> 1) & m1;
+  v = (v & m2) + ((v >> 2) & m2);
+  v = (v + (v >> 4)) & m4;
+  return (v * h01) >> (sizeof(v) * 8 - 8);
+}
+
+/* Same for a 64-bit value on the platforms where size_t is 32-bit. */
+MDBX_MAYBE_UNUSED static inline size_t hw64(uint64_t v) {
+  size_t r = hamming_weight((size_t)v);
+  if (sizeof(v) > sizeof(r))
+    r += hamming_weight((size_t)(v >> sizeof(r) * 4 >> sizeof(r) * 4));
+  return r;
+}
+
+/* Bob Jenkins's small PRNG: https://burtleburtle.net/bob/rand/smallprng.html.
+ * Mutates the given 128-bit state in-place, used to shake the boot id. */
+MDBX_MAYBE_UNUSED static inline void jenkins_prng(bin128_t *p) {
+  const uint32_t e = p->a - (p->b << 23 | p->b >> 9);
+  p->a = p->b ^ (p->c << 16 | p->c >> 16);
+  p->b = p->c + (p->d << 11 | p->d >> 21);
+  p->c = p->d + e;
+  p->d = e + p->a;
+}
 
 MDBX_INTERNAL bin128_t mul64x64_128_fallback(uint64_t x, uint64_t y);
 
@@ -3798,9 +4478,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION static inline size_t log2n_powerof
 /* An PNL is an Page Number List, a sorted array of IDs.
  *
  * The first element of the array is a counter for how many actual page-numbers
- * are in the list. By default PNLs are sorted in descending order, this allow
- * cut off a page with lowest pgno (at the tail) just truncating the list. The
- * sort order of PNLs is controlled by the MDBX_PNL_ASCENDING build option. */
+ * are in the list. PNLs are sorted in descending order, this allow cut off a
+ * page with lowest pgno (at the tail) just truncating the list. */
 typedef pgno_t *pnl_t;
 typedef const pgno_t *const_pnl_t;
 
@@ -3809,15 +4488,6 @@ typedef const pgno_t *const_pnl_t;
 #define MDBX_PNL_BEGIN(pl) (&(pl)[1])
 #define MDBX_PNL_END(pl) (&(pl)[pnl_size(pl) + 1])
 
-#if MDBX_PNL_ASCENDING
-#define MDBX_PNL_ORDERED(first, last) ((first) < (last))
-#define MDBX_PNL_DISORDERED(first, last) ((first) >= (last))
-#define MDBX_PNL_REVERSED(first, last) ((first) > (last))
-#define MDBX_PNL_EDGE(pl) ((pl) + 1)
-#define MDBX_PNL_LEAST(pl) MDBX_PNL_FIRST(pl)
-#define MDBX_PNL_MOST(pl) MDBX_PNL_LAST(pl)
-#define MDBX_PNL_CONTIGUOUS(prev, next, span) (((next) - (prev)) == (span))
-#else
 #define MDBX_PNL_ORDERED(first, last) ((first) > (last))
 #define MDBX_PNL_DISORDERED(first, last) ((first) <= (last))
 #define MDBX_PNL_REVERSED(first, last) ((first) < (last))
@@ -3825,7 +4495,6 @@ typedef const pgno_t *const_pnl_t;
 #define MDBX_PNL_LEAST(pl) MDBX_PNL_LAST(pl)
 #define MDBX_PNL_MOST(pl) MDBX_PNL_FIRST(pl)
 #define MDBX_PNL_CONTIGUOUS(prev, next, span) (((prev) - (next)) == (span))
-#endif /* MDBX_PNL_ASCENDING */
 
 #ifndef __cplusplus
 
@@ -3925,15 +4594,31 @@ MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL size_t pnl_search_nochk(const const_pnl
 
 MDBX_INTERNAL void pnl_sort_nochk(pnl_t pnl);
 
-MDBX_INTERNAL bool pnl_check(const const_pnl_t pnl, const size_t limit);
+/* A light-weight check of a page-number list: the list size bounds and the
+ * page-number range, all O(1). It intentionally does not scan the page
+ * numbers for disorder or duplicates, so it is suitable for assertions and
+ * other places where the list is expected to be valid by construction.
+ * Use pnl_check_full() for untrusted data, e.g. records read from the GC
+ * tree, where the O(n) ordering check must run. */
+MDBX_INTERNAL bool pnl_check_lite(const const_pnl_t pnl, const size_t limit);
+
+/* A full check of a page-number list: the same O(1) bounds as pnl_check_lite()
+ * plus a scan verifying that the list is strictly ordered, which also
+ * rejects internal duplicates. This is the variant for untrusted (on-disk
+ * or externally provided) data. */
+MDBX_INTERNAL bool pnl_check_full(const const_pnl_t pnl, const size_t limit);
 
 MDBX_MAYBE_UNUSED static inline bool pnl_check_allocated(const const_pnl_t pnl, const size_t limit) {
-  return pnl == nullptr || (pnl_alloclen(pnl) >= pnl_size(pnl) && pnl_check(pnl, limit));
+  return pnl == nullptr || (pnl_alloclen(pnl) >= pnl_size(pnl) && pnl_check_lite(pnl, limit));
+}
+
+MDBX_MAYBE_UNUSED static inline bool pnl_check_full_allocated(const const_pnl_t pnl, const size_t limit) {
+  return pnl == nullptr || (pnl_alloclen(pnl) >= pnl_size(pnl) && pnl_check_full(pnl, limit));
 }
 
 MDBX_MAYBE_UNUSED static inline void pnl_sort(pnl_t pnl, size_t limit4check) {
   pnl_sort_nochk(pnl);
-  ASSERT(pnl_check(pnl, limit4check));
+  ASSERT(pnl_check_lite(pnl, limit4check));
   (void)limit4check;
 }
 
@@ -3968,14 +4653,12 @@ MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline bool pnl_contains(con
 MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline bool pnl_contains_span(const const_pnl_t pnl, pgno_t pgno,
                                                                                   pgno_t span) {
   size_t n = pnl_search_nochk(pnl, pgno);
-#if MDBX_PNL_ASCENDING
-#error "FIXME: Since 2026-04-01 alternatives to MDBX_PNL_ASCENDING = 0 are no longer supported."
-#else
   return n >= span && pnl[n] == pgno && MDBX_PNL_CONTIGUOUS(pnl[n - span + 1], pnl[n], span - 1);
-#endif /* MDBX_PNL_ASCENDING */
 }
 
 MDBX_INTERNAL size_t pnl_merge(pnl_t dst, const const_pnl_t src);
+
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL bool pnl_intersect(const const_pnl_t a, const const_pnl_t b);
 
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL size_t pnl_maxspan(const const_pnl_t pnl);
 

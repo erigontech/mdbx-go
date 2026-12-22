@@ -111,6 +111,7 @@ const (
 	DbgDump            = C.MDBX_DBG_DUMP
 	DbgLegacyMultiOpen = C.MDBX_DBG_LEGACY_MULTIOPEN
 	DbgLegacyTxOverlap = C.MDBX_DBG_LEGACY_OVERLAP
+	DbgErr             = C.MDBX_DBG_ERR
 	DbgDoNotChange     = C.MDBX_DBG_DONTCHANGE
 )
 

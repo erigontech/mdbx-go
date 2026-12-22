@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.4-0-g716ce9d5 at 2026-09-18T22:53:42+03:00).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -26,12 +26,35 @@
 
 #include "mdbx-internals.h"
 
+#if IS_WINDOWS
+/* The POSIX errno/E*-macros poison (the dev-tree tripwire against using
+ * POSIX codes outside OSAL) is pushed HERE, in the library-internal entry
+ * header, and NOT in essentials.h: essentials is also included by the
+ * library's consumers (tests, tools, examples) together with the STL and
+ * other non-library headers, which the poison would break. Everything
+ * that includes internals.h is library code, for which the poison is
+ * intended; a consumer-side unit (e.g. the C++ API in mdbx.c++ or a
+ * white-box test) pops the macros right before its non-library headers.
+ * The amalgamated (dist) sources carry no poison at all: the dist rules
+ * strip the push/pop include lines. */
+#endif /* Windows */
+
 #ifdef _MSC_VER
 #pragma warning(push, 1)
 #if _MSC_VER > 1913
 #pragma warning(disable : 5054) /* deprecated between enumerations of different types */
 #endif
 #endif /* MSVC */
+
+#if MDBX_LOCKING == MDBX_LOCKING_SYSV
+#define MDBX_SYSVFTOK_SIGN_CHUNKS 6 /* ftok extended signature */
+typedef struct mdbx_ftok {
+  key_t key;
+  /* Extra semaphores whose semval holds the database signature, so a key
+   * collision with another database's live set can be detected. */
+  unsigned short signature[MDBX_SYSVFTOK_SIGN_CHUNKS];
+} mdbx_ftok_t;
+#endif /* MDBX_LOCKING_SYSV */
 
 typedef struct dp dp_t;
 typedef struct dpl dpl_t;
@@ -144,7 +167,7 @@ MDBX_MAYBE_UNUSED static inline void *bcopy_4(void *const __restrict dst, const 
 
 MDBX_MAYBE_UNUSED static inline void *bcopy_8(void *const __restrict dst, const void *const __restrict src) {
   uint8_t *__restrict d = (uint8_t *)dst;
-  const uint8_t *__restrict s = (uint8_t *)src;
+  const uint8_t *__restrict s = (const uint8_t *)src;
   d[0] = s[0];
   d[1] = s[1];
   d[2] = s[2];
@@ -154,6 +177,11 @@ MDBX_MAYBE_UNUSED static inline void *bcopy_8(void *const __restrict dst, const 
   d[6] = s[6];
   d[7] = s[7];
   return d;
+}
+
+MDBX_MAYBE_UNUSED static inline void *bcopy_16(void *const __restrict dst, const void *const __restrict src) {
+  bcopy_8(dst, src);
+  return bcopy_8((uint8_t *)dst + 8, (const uint8_t *)src + 8);
 }
 
 MDBX_NOTHROW_PURE_FUNCTION MDBX_MAYBE_UNUSED static inline uint16_t unaligned_peek_u16(const size_t expected_alignment,
@@ -313,132 +341,6 @@ MDBX_MAYBE_UNUSED static inline void poke_pgno(void *const __restrict ptr, const
     memcpy(ptr, &pgno, sizeof(pgno));
 }
 
-#if IS_WINDOWS
-
-typedef union osal_srwlock {
-  __anonymous_struct_extension__ struct {
-    long volatile readerCount;
-    long volatile writerCount;
-  };
-  RTL_SRWLOCK native;
-} osal_srwlock_t;
-
-typedef void(WINAPI *osal_srwlock_t_function)(osal_srwlock_t *);
-
-#if _WIN32_WINNT < 0x0600 /* prior to Windows Vista */
-typedef enum _FILE_INFO_BY_HANDLE_CLASS {
-  FileBasicInfo,
-  FileStandardInfo,
-  FileNameInfo,
-  FileRenameInfo,
-  FileDispositionInfo,
-  FileAllocationInfo,
-  FileEndOfFileInfo,
-  FileStreamInfo,
-  FileCompressionInfo,
-  FileAttributeTagInfo,
-  FileIdBothDirectoryInfo,
-  FileIdBothDirectoryRestartInfo,
-  FileIoPriorityHintInfo,
-  FileRemoteProtocolInfo,
-  MaximumFileInfoByHandleClass
-} FILE_INFO_BY_HANDLE_CLASS,
-    *PFILE_INFO_BY_HANDLE_CLASS;
-
-typedef struct _FILE_END_OF_FILE_INFO {
-  LARGE_INTEGER EndOfFile;
-} FILE_END_OF_FILE_INFO, *PFILE_END_OF_FILE_INFO;
-
-#define REMOTE_PROTOCOL_INFO_FLAG_LOOPBACK 0x00000001
-#define REMOTE_PROTOCOL_INFO_FLAG_OFFLINE 0x00000002
-
-typedef struct _FILE_REMOTE_PROTOCOL_INFO {
-  USHORT StructureVersion;
-  USHORT StructureSize;
-  DWORD Protocol;
-  USHORT ProtocolMajorVersion;
-  USHORT ProtocolMinorVersion;
-  USHORT ProtocolRevision;
-  USHORT Reserved;
-  DWORD Flags;
-  struct {
-    DWORD Reserved[8];
-  } GenericReserved;
-  struct {
-    DWORD Reserved[16];
-  } ProtocolSpecificReserved;
-} FILE_REMOTE_PROTOCOL_INFO, *PFILE_REMOTE_PROTOCOL_INFO;
-
-#endif /* _WIN32_WINNT < 0x0600 (prior to Windows Vista) */
-
-typedef BOOL(WINAPI *MDBX_GetFileInformationByHandleEx)(_In_ HANDLE hFile,
-                                                        _In_ FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
-                                                        _Out_ LPVOID lpFileInformation, _In_ DWORD dwBufferSize);
-
-typedef BOOL(WINAPI *MDBX_GetVolumeInformationByHandleW)(
-    _In_ HANDLE hFile, _Out_opt_ LPWSTR lpVolumeNameBuffer, _In_ DWORD nVolumeNameSize,
-    _Out_opt_ LPDWORD lpVolumeSerialNumber, _Out_opt_ LPDWORD lpMaximumComponentLength,
-    _Out_opt_ LPDWORD lpFileSystemFlags, _Out_opt_ LPWSTR lpFileSystemNameBuffer, _In_ DWORD nFileSystemNameSize);
-
-typedef DWORD(WINAPI *MDBX_GetFinalPathNameByHandleW)(_In_ HANDLE hFile, _Out_ LPWSTR lpszFilePath,
-                                                      _In_ DWORD cchFilePath, _In_ DWORD dwFlags);
-
-typedef BOOL(WINAPI *MDBX_SetFileInformationByHandle)(_In_ HANDLE hFile,
-                                                      _In_ FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
-                                                      _Out_ LPVOID lpFileInformation, _In_ DWORD dwBufferSize);
-
-typedef NTSTATUS(NTAPI *MDBX_NtFsControlFile)(IN HANDLE FileHandle, IN OUT HANDLE Event,
-                                              IN OUT PVOID /* PIO_APC_ROUTINE */ ApcRoutine, IN OUT PVOID ApcContext,
-                                              OUT PIO_STATUS_BLOCK IoStatusBlock, IN ULONG FsControlCode,
-                                              IN OUT PVOID InputBuffer, IN ULONG InputBufferLength,
-                                              OUT OPTIONAL PVOID OutputBuffer, IN ULONG OutputBufferLength);
-
-typedef uint64_t(WINAPI *MDBX_GetTickCount64)(void);
-
-#if !defined(_WIN32_WINNT_WIN8) || _WIN32_WINNT < _WIN32_WINNT_WIN8
-typedef struct _WIN32_MEMORY_RANGE_ENTRY {
-  PVOID VirtualAddress;
-  SIZE_T NumberOfBytes;
-} WIN32_MEMORY_RANGE_ENTRY, *PWIN32_MEMORY_RANGE_ENTRY;
-#endif /* Windows 8.x */
-
-typedef BOOL(WINAPI *MDBX_PrefetchVirtualMemory)(HANDLE hProcess, ULONG_PTR NumberOfEntries,
-                                                 PWIN32_MEMORY_RANGE_ENTRY VirtualAddresses, ULONG Flags);
-
-typedef enum _SECTION_INHERIT { ViewShare = 1, ViewUnmap = 2 } SECTION_INHERIT;
-
-typedef NTSTATUS(NTAPI *MDBX_NtExtendSection)(IN HANDLE SectionHandle, IN PLARGE_INTEGER NewSectionSize);
-
-typedef LSTATUS(WINAPI *MDBX_RegGetValueA)(HKEY hkey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType,
-                                           PVOID pvData, LPDWORD pcbData);
-
-typedef long(WINAPI *MDBX_CoCreateGuid)(bin128_t *guid);
-
-NTSYSAPI ULONG RtlRandomEx(PULONG Seed);
-
-typedef BOOL(WINAPI *MDBX_SetFileIoOverlappedRange)(HANDLE FileHandle, PUCHAR OverlappedRangeStart, ULONG Length);
-
-struct libmdbx_imports {
-  osal_srwlock_t_function srwl_Init;
-  osal_srwlock_t_function srwl_AcquireShared;
-  osal_srwlock_t_function srwl_ReleaseShared;
-  osal_srwlock_t_function srwl_AcquireExclusive;
-  osal_srwlock_t_function srwl_ReleaseExclusive;
-  MDBX_NtExtendSection NtExtendSection;
-  MDBX_GetFileInformationByHandleEx GetFileInformationByHandleEx;
-  MDBX_GetVolumeInformationByHandleW GetVolumeInformationByHandleW;
-  MDBX_GetFinalPathNameByHandleW GetFinalPathNameByHandleW;
-  MDBX_SetFileInformationByHandle SetFileInformationByHandle;
-  MDBX_NtFsControlFile NtFsControlFile;
-  MDBX_PrefetchVirtualMemory PrefetchVirtualMemory;
-  MDBX_GetTickCount64 GetTickCount64;
-  MDBX_RegGetValueA RegGetValueA;
-  MDBX_SetFileIoOverlappedRange SetFileIoOverlappedRange;
-  MDBX_CoCreateGuid CoCreateGuid;
-};
-
-#endif /* Windows */
-
 enum signatures {
   env_signature = INT32_C(0x1A899641),
   txn_signature = INT32_C(0x13D53A31),
@@ -488,12 +390,28 @@ typedef struct search_foliage_result {
 typedef size_t (*MDBX_search_branch)(const MDBX_cursor *mc, const MDBX_val *key);
 typedef sfr_t (*MDBX_search_foliage)(MDBX_cursor *mc, const MDBX_val *key);
 
-/* Comparing/ordering and length constraints */
+/* Comparing/ordering and length constraints.
+ *
+ * The instances of the shared kvx-table (env->kvs[dbi].clc) are read by
+ * arbitrary threads, while lmin/lmax and the search methods are narrowed
+ * from the search hot path (tree_search_*_configure(), the page checks,
+ * the cursor setup) by relaxed-atomic stores. Every narrowing is
+ * idempotent within a configuration, and each store site is guarded by
+ * the fallback checks (the key length within [lmin, lmax], the
+ * ordinal == lmin == lmax equality, the dupfix_size against the current
+ * bounds). So an observer facing a torn or stale pair either fails the
+ * guard - which only re-triggers the lazy re-specialization - or passes
+ * benignly: the search itself re-verifies the page content, a false pass
+ * is an empty search. The specialized dispatch is granted only under the
+ * observer's own page width (the ordinal taken from the page the
+ * observer reads), which a torn pair does not forge into an invalid
+ * comparator. The relaxed order suffices: no other data depends on the
+ * stores' visibility order. */
 typedef struct clc {
-  MDBX_cmp_func cmp; /* comparator */
-  size_t lmin, lmax; /* min/max length constraints */
-  MDBX_search_branch search_branch;
-  MDBX_search_foliage search_foliage;
+  MDBX_cmp_func cmp;             /* comparator */
+  mdbx_atomic_size_t lmin, lmax; /* min/max length constraints */
+  mdbx_atomic_uintptr_t search_branch;
+  mdbx_atomic_uintptr_t search_foliage;
   void *reserve_node_add;
   void *reserve_node_del;
 } clc_t;
@@ -555,19 +473,29 @@ enum dbi_state {
 
 enum txn_flags {
   txn_ro_flat = MDBX_TXN_RDONLY,
-  txn_ro_nested = UINT32_C(0x0800),
+  txn_parked = MDBX_TXN_PARKED,
+  txn_shrink_allowed = UINT32_C(0x200),
+  txn_unmap_allowed = UINT32_C(0x400),
+  txn_mapmove_allowed = UINT32_C(0x800),
+  /* The transaction may unmap/remap the database mapping (possibly with an
+   * address change) for resize; see dxb_resize()/osal_mresize(). */
+  txn_unmap_or_move_allowed = txn_unmap_allowed | txn_mapmove_allowed,
+  txn_ro_nested = UINT32_C(0x1000),
   txn_ro_both = txn_ro_flat | txn_ro_nested,
+  txn_gc_drained = UINT32_C(0x02000000) /* GC was depleted up to oldest reader */,
+  txn_nipped = UINT32_C(0x04000000),
+  txn_may_have_cursors = UINT32_C(0x08000000),
+  txn_remap_locked = UINT32_C(0x20000000),
   txn_ro_begin_flags = MDBX_TXN_RDONLY | MDBX_TXN_RDONLY_PREPARE,
   txn_rw_begin_flags = MDBX_TXN_NOMETASYNC | MDBX_TXN_NOSYNC | MDBX_TXN_TRY,
   txn_rw_already_locked = MDBX_TXN_RDONLY_PREPARE & ~MDBX_TXN_RDONLY,
-  txn_nipped = UINT32_C(0x1000),
-  txn_shrink_allowed = UINT32_C(0x40000000),
-  txn_parked = MDBX_TXN_PARKED,
-  txn_gc_drained = 0x100 /* GC was depleted up to oldest reader */,
-  txn_may_have_cursors = 0x400,
+  txn_mresize_flags = txn_shrink_allowed | txn_unmap_allowed | txn_mapmove_allowed | txn_remap_locked,
   txn_state_flags = MDBX_TXN_FINISHED | MDBX_TXN_ERROR | MDBX_TXN_DIRTY | MDBX_TXN_SPILLS | MDBX_TXN_HAS_CHILD |
                     MDBX_TXN_INVALID | txn_gc_drained
 };
+
+struct dbi_rename_undo;
+struct dbi_rebind_tracking;
 
 /* A database transaction.
  * Every operation requires a transaction handle. */
@@ -606,6 +534,15 @@ struct MDBX_txn {
   /* Массив с головами односвязных списков отслеживания курсоров. */
   MDBX_cursor **cursors;
 
+  /* Отложенный undo переименований таблиц, выполненных в этой транзакции
+     (см. dbi_rename_undo_t в dbi.c). */
+  struct dbi_rename_undo *dbi_rename_undo;
+
+  /* Отложенный undo переключения реестра окружения при пересоздании таблицы
+     в этой транзакции (см. dbi_rebind_tracking_t в dbi.c), при commit вложенной
+     обязательство переходит к родителю. */
+  struct dbi_rebind_tracking *dbi_rebind_tracking;
+
   /* "Канареечные" маркеры/счетчики */
   MDBX_canary canary;
 
@@ -621,6 +558,12 @@ struct MDBX_txn {
     struct {
       /* For read txns: This thread/txn's slot table slot, or nullptr. */
       reader_slot_t *slot;
+      /* The mapped database body base as seen by this transaction: saved at
+       * start, checked at unpark to detect a mapping move while parked, when
+       * the held pointers become stale. The per-transaction
+       * base for forming page addresses is the subject of the refactoring
+       *. */
+      void *base;
     } ro;
     struct {
       troika_t troika;
@@ -632,9 +575,12 @@ struct MDBX_txn {
         rkl_t comeback;    /* The list of ids of records returned into GC during commit, etc */
       } gc;
       bool prefault_write_activated;
-#if MDBX_ENABLE_REFUND
-      pgno_t loose_refund_wl /* FIXME: describe */;
-#endif /* MDBX_ENABLE_REFUND */
+      /* Loose-refund waterline: the topmost extent of the loose pages list
+       * (max loose pgno + 2) since the last refund. A waterline above
+       * the first_unallocated edge means there are loose pages at/near
+       * the edge which refund_loose() may return to shrink the geometry.
+       * Consulted by txn_refund() and gc_alloc_single(). */
+      pgno_t loose_refund_wl;
       /* a sequence to spilling dirty page with LRU policy */
       unsigned dirtylru;
       /* dirtylist room: Dirty array size - dirty pages visible to this txn.
@@ -659,9 +605,12 @@ struct MDBX_txn {
            * shifted left by 1, deleted slots have the LSB set. */
           pnl_t __restrict list;
         } spilled;
-        size_t writemap_dirty_npages;
-        size_t writemap_spilled_npages;
       };
+      /* WRITEMAP mode keeps two counters instead of the spilled dirty list above */
+      struct {
+        size_t dirty_npages;
+        size_t spilled_npages;
+      } writemap;
       void *preserve_parent_userctx;
       /* In write txns, next is located the array of cursors for each DB */
     } wr;
@@ -804,7 +753,12 @@ enum env_flags {
   ENV_USABLE_FLAGS = ENV_CHANGEABLE_FLAGS | ENV_CHANGELESS_FLAGS,
   /* A flag for checking any non-synchronous mode. The MDBX_SAFE_NOSYNC bit is sufficient here,
    * since it is included in MDBX_UTTERLY_NOSYNC. */
-  ENV_UNSYNC = MDBX_SAFE_NOSYNC
+  ENV_UNSYNC = MDBX_SAFE_NOSYNC,
+  /* The (non-)durability mode flags recorded in lck->envmode. */
+  ENV_DURABILITY_FLAGS = MDBX_SAFE_NOSYNC | MDBX_UTTERLY_NOSYNC | MDBX_NOMETASYNC,
+  /* The mode flags recorded in lck->envmode by the first process
+   * that opened the database for writing. */
+  ENV_MODE_FLAGS = ENV_DURABILITY_FLAGS | MDBX_LIFORECLAIM | MDBX_NORDAHEAD | MDBX_RDONLY | MDBX_WRITEMAP
 };
 
 /* The database environment. */
@@ -816,12 +770,43 @@ struct MDBX_env {
   osal_mmap_t dxb_mmap; /* The main data file */
 #define lazy_fd dxb_mmap.fd
   mdbx_filehandle_t dsync_fd, fd4meta;
+  /* The read-write ALIAS view of the datafile's meta-pages region: a second mapping/view of
+   * the same file, through which the commit without MDBX_WRITEMAP writes the metas with
+   * direct ordered stores. Exists only under the MDBX_META_RW_ALIAS build option (on by
+   * default; the option-off build runs the master's two-write pwrite protocol), i.e. the
+   * zero scrambled value below is the regular state of every option-off build. Only the
+   * XOR-scrambled base is ever stored and the decoded pointer exists only as a LOCAL of the
+   * commit-path and lifecycle functions - see the meta-rw-alias lemma of
+   * docs/engineering/libmdbx-invariants.md. */
+  struct {
+    /* Only the XOR-scrambled base is ever stored (`base ^ secret`), never the decoded
+     * pointer (see the comment above). */
+    uintptr_t scrambled;
+    /* the XOR-partner of the scrambled base, minted by meta_rw_secret_mint() */
+    uintptr_t secret;
+    /* the alias view's ACTUAL mapped length: the requested NUM_METAS-pages span clamped to the
+     * file/section sizes (a view may not exceed a section on Windows), used for every unmap,
+     * guard-span arithmetic and range assert - the clamp is decided once at the open and
+     * re-checked by every re-place, both in meta_rw_view_bytes(), and this field is its
+     * storage */
+    size_t length;
+    /* the pre-held slot's whole reservation, when the alias view was placed into it (0 = a
+     * candidate/plain placement): the POSIX unmap frees the whole reservation, the Windows one
+     * released it before the view was placed - either way the range is freed exactly once */
+    size_t slot_span;
+    /* whether the alias view was placed inside a guarded span (MDBX_META_RW_GUARD) - the
+     * destroy path must free what was actually placed, also for the unguarded fallback */
+    bool guarded;
+  } meta_rw;
 #if IS_WINDOWS
   HANDLE dxb_lock_event;
   HANDLE lck_lock_event;
 #endif                  /* Windows */
   osal_mmap_t lck_mmap; /* The lock file */
   lck_t *lck;
+  /* The cached identities of the opened files: used by the
+   * neighbors-check in lck_setup(), which requires no opening of the lck-file. */
+  osal_fileid_t lck_fileid, dxb_fileid;
 
   uint16_t leaf_nodemax;   /* max size of a leaf-node */
   uint16_t branch_nodemax; /* max size of a branch-node */
@@ -848,9 +833,9 @@ struct MDBX_env {
   mdbx_atomic_uint32_t *dbi_seqs; /* array of dbi sequence numbers */
   unsigned maxgc_large1page;      /* Number of pgno_t fit in a single large page */
   unsigned maxgc_per_branch;
-  mdbx_pid_t registered_reader_pid; /* have liveness lock in reader table */
-  void *userctx;                    /* User-settable context */
-  MDBX_hsr_func hsr_callback;       /* Callback for kicking laggard readers */
+  mdbx_pid_t registered_livepid; /* have liveness lock (process working with DB) */
+  void *userctx;                 /* User-settable context */
+  MDBX_hsr_func hsr_callback;    /* Callback for kicking laggard readers */
   size_t madv_threshold;
 
   struct {
@@ -865,6 +850,10 @@ struct MDBX_env {
     uint8_t spill_parent4child_denominator;
     uint16_t merge_threshold_dot16;
     uint16_t split_reserve_dot16;
+    /* Minimal period between attempts to shrink the datafile, in monotonic
+     * units (see osal_monotime()); zero means no throttling. Affects the
+     * current process only. */
+    uint64_t shrink_retry_period;
 #if !IS_WINDOWS
     unsigned writethrough_threshold;
 #endif /* Windows */
@@ -902,9 +891,9 @@ struct MDBX_env {
   } geo_in_bytes;
 
 #if MDBX_LOCKING == MDBX_LOCKING_SYSV
-  union {
-    key_t key;
+  struct {
     int semid;
+    mdbx_ftok_t ft;
   } me_sysv_ipc;
 #endif /* MDBX_LOCKING == MDBX_LOCKING_SYSV */
   bool incore;
@@ -941,7 +930,21 @@ struct MDBX_env {
   osal_ioring_t ioring;
 
 #if IS_WINDOWS
+  /* Monotonic timestamp of the last datafile-shrink attempt, for the
+   * per-process throttling of shrink-through-un-map. Kept here
+   * (a per-process field) rather than in the shared lck_t, so no lock-file
+   * format/version change is required. */
+  uint64_t shrink_last_attempt;
   osal_srwlock_t remap_lock;
+  /* Leaf lock serializing concurrent resizers. remap_lock is now
+   * taken shared for a plain grow, so two growers (a read txn noticing the file
+   * grew by another process, and the writer growing it) could otherwise mutate
+   * env->dxb_mmap and call NtExtendSection() concurrently. This mutex makes
+   * grow-vs-grow and grow-vs-shrink mutually exclusive without blocking
+   * readers, which only ever hold remap_lock shared. Always acquired BEFORE
+   * remap_lock and released AFTER it, and never held across a blocking wait on
+   * remap_lock, so it stays a leaf (no deadlock cycle). */
+  osal_fastmutex_t resize_mutex;
   /* Workaround for LockFileEx and WriteFile multithread bug */
   CRITICAL_SECTION lck_event_cs;
   CRITICAL_SECTION dxb_event_cs;
@@ -993,8 +996,18 @@ MDBX_MAYBE_UNUSED static void static_checks(void) {
 
   STATIC_ASSERT_MSG((txn_state_flags & (txn_rw_begin_flags | txn_ro_begin_flags)) == 0,
                     "Oops, some txn flags overlapped or wrong");
-  STATIC_ASSERT_MSG(((txn_rw_begin_flags | txn_ro_begin_flags | txn_state_flags) & txn_shrink_allowed) == 0,
-                    "Oops, some txn flags overlapped or wrong");
+  /* The mresize request bits travel within the txn-flags space and are mixed with the env-flags when passed to
+   * dxb_resize()/osal_mresize(), so any overlap would corrupt one flags-domain through another (historically
+   * txn_unmap_allowed collided with MDBX_ACCEDE this way). The explicit (unsigned) casts keep MSVC happy with
+   * the mixed signed/unsigned enum arithmetics. */
+  STATIC_ASSERT_MSG(
+      ((unsigned)txn_mresize_flags &
+       (unsigned)(txn_state_flags | txn_rw_begin_flags | txn_ro_begin_flags | txn_ro_nested | txn_may_have_cursors |
+                  txn_nipped | txn_parked | MDBX_TXN_AUTOUNPARK | MDBX_TXN_OUSTED | MDBX_TXN_TRY)) == 0,
+      "Oops, the mresize request bits overlap another txn-flags domain");
+  STATIC_ASSERT_MSG(((unsigned)txn_mresize_flags &
+                     (unsigned)(MDBX_RDONLY | MDBX_WRITEMAP | MDBX_UTTERLY_NOSYNC | MDBX_NOSTICKYTHREADS)) == 0,
+                    "Oops, the mresize request bits overlap the env-flags mixed into mresize_flags");
 
   STATIC_ASSERT(sizeof(reader_slot_t) == 32);
 #if MDBX_LOCKING > 0
@@ -1020,8 +1033,6 @@ MDBX_MAYBE_UNUSED static void static_checks(void) {
 }
 #endif /* Disabled for MSVC 19.0 (VisualStudio 2015) */
 
-/******************************************************************************/
-
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif /* MSVC */
@@ -1039,6 +1050,9 @@ MDBX_MAYBE_UNUSED static void static_checks(void) {
 #define _SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING
 #endif /* #define _SILENCE_EXPERIMENTAL_FILESYSTEM_DEPRECATION_WARNING */
 #endif /* _MSC_VER */
+
+#if IS_WINDOWS
+#endif /* Windows */
 
 #include "mdbx.h++"
 
@@ -1301,7 +1315,7 @@ namespace mdbx {
 
 [[noreturn]] __cold void throw_bad_value_size() { throw bad_value_size(MDBX_BAD_VALSIZE); }
 
-__cold exception::exception(const ::mdbx::error &error) noexcept : base(error.what()), error_(error) {}
+__cold exception::exception(const ::mdbx::error &error) : base(error.what()), error_(error) {}
 
 __cold exception::~exception() noexcept {}
 
@@ -1447,10 +1461,13 @@ __cold void error::throw_exception() const {
 //------------------------------------------------------------------------------
 
 bool slice::is_printable(bool disable_utf8) const noexcept {
+  /* The tag respacing keeps the ASCII-mode test `((P_ | X_) & map[c]) == 0`
+   * exact: the length-lead tags (2..4) << LS occupy bits 5 and above, whereas
+   * P_ and X_ sit at bits 4 and 3, i.e. never alias the lead tags. */
   enum : byte {
-    LS = 4,                // shift for UTF8 sequence length
-    P_ = 1 << LS,          // printable ASCII flag
-    X_ = 1 << (LS - 1),    // printable extended ASCII flag
+    LS = 5,                // shift for UTF8 sequence length
+    P_ = 1 << (LS - 1),    // printable ASCII flag
+    X_ = 1 << (LS - 2),    // printable extended ASCII flag
     N_ = 0,                // non-printable ASCII
     r80_BF = 0,            // flag for UTF8 2nd byte range
     rA0_BF = 1,            // flag for UTF8 2nd byte range
@@ -1474,9 +1491,25 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
     F4 = 4 << LS | r80_8F, // U+100000..U+10FFFF | F4     | 80..8F | 80..BF |...
   };
 
+  /* the ASCII-mode mask must not alias any of the UTF8 length-lead tags,
+   * including their second-byte range flags, and vice versa the dispatch
+   * below separates N_, X_ and P_ by the shift (LS - 2) */
+  static_assert(((P_ | X_) & (2 << LS | 3 << LS | 4 << LS)) == 0 && ((P_ | X_) & second_range_mask) == 0 &&
+                    (P_ >> (LS - 2)) == 2 && (X_ >> (LS - 2)) == 1 && ((2 << LS) >> (LS - 2)) == 2 * 4 &&
+                    ((3 << LS) >> (LS - 2)) == 3 * 4 && ((4 << LS) >> (LS - 2)) == 4 * 4 && F4 <= 255,
+                "is_printable() tag encoding is broken");
+
   static const byte range_from[] = {0x80, 0xA0, 0x80, 0x90, 0x80};
   static const byte range_to[] = {0xBF, 0xBF, 0x9F, 0xBF, 0x8F};
 
+  /* C0/C1 are N_, not X_: the documented ASCII-mode contract (the Doxygen
+   * of slice::is_printable in mdbx++/decl-slice.h++) keeps the whole lead
+   * range C0..F4 out of the printable extended codes; of these leads C0
+   * and C1 never begin a valid UTF8 sequence - the always-invalid overlong
+   * two-byte encodings - and are the only leads this map would otherwise
+   * tag X_. F5..FF are not lead bytes and stay X_. The UTF8 mode rejects
+   * C0/C1 via the default case all along, so the ASCII-mode mask test is
+   * what these entries actually change. */
   static const byte map[256] = {
       //  1   2   3   4   5   6   7   8   9   a   b   c   d   e   f
       N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, // 00
@@ -1491,8 +1524,8 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
       N_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, N_, X_, X_, // 90
       X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, // a0
       X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, // b0
-      X_, X_, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // c0
-      C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // df
+      N_, N_, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // c0
+      C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // d0
       E0, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, ED, EE, EE, // e0
       F0, F1, F1, F1, F4, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_  // f0
   };
@@ -1514,20 +1547,20 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
     const auto bits = map[*src];
     const auto second_from = range_from[bits & second_range_mask];
     const auto second_to = range_to[bits & second_range_mask];
-    switch (bits >> LS) {
+    switch (bits >> (LS - 2)) {
     default:
       MDBX_CXX20_UNLIKELY return false;
-    case 1:
+    case P_ >> (LS - 2): /* single-byte printable ASCII */
       src += 1;
       continue;
-    case 2:
+    case 2 << 2: /* 2-byte sequence lead, C2..DF */
       if (MDBX_UNLIKELY(src + 1 >= end))
         MDBX_CXX20_UNLIKELY return false;
       if (MDBX_UNLIKELY(src[1] < second_from || src[1] > second_to))
         MDBX_CXX20_UNLIKELY return false;
       src += 2;
       continue;
-    case 3:
+    case 3 << 2: /* 3-byte sequence lead, E0..EF */
       if (MDBX_UNLIKELY(src + 2 >= end))
         MDBX_CXX20_UNLIKELY return false;
       if (MDBX_UNLIKELY(src[1] < second_from || src[1] > second_to))
@@ -1536,7 +1569,7 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
         MDBX_CXX20_UNLIKELY return false;
       src += 3;
       continue;
-    case 4:
+    case 4 << 2: /* 4-byte sequence lead, F0..F4 */
       if (MDBX_UNLIKELY(src + 3 >= end))
         MDBX_CXX20_UNLIKELY return false;
       if (MDBX_UNLIKELY(src[1] < second_from || src[1] > second_to))
@@ -1974,20 +2007,23 @@ char *from_base58::write_bytes(char *__restrict const dest, size_t dest_size) co
   }
 
   b58_buffer buf(end - begin, 47, 64);
-  auto slice = b58_decode(buf, begin, end, ignore_spaces);
-  memcpy(ptr, slice.data(), slice.length());
-  return ptr + slice.length();
+  const auto decoded = b58_decode(buf, begin, end, ignore_spaces);
+  memcpy(ptr, decoded.data(), decoded.length());
+  ptr += decoded.length();
+  return ptr;
 }
 
 bool from_base58::is_erroneous() const noexcept {
+  bool got = false;
   auto begin = source.byte_ptr();
   auto const end = source.end_byte_ptr();
   while (begin < end) {
-    if (MDBX_UNLIKELY(b58_map[*begin] < 0 && !(ignore_spaces && isspace(*begin))))
-      return true;
-    ++begin;
+    const auto value = b58_map[*begin++];
+    got |= value >= 0;
+    if (MDBX_UNLIKELY(value < 0 && !(ignore_spaces && isspace(begin[-1]))))
+      MDBX_CXX20_UNLIKELY return true;
   }
-  return false;
+  return !got;
 }
 
 //------------------------------------------------------------------------------
@@ -2236,7 +2272,7 @@ __cold MDBX_env_flags_t env::operate_parameters::make_flags(bool accede, bool us
   if (options.enable_validation)
     flags |= MDBX_VALIDATION;
 
-  if (mode != readonly) {
+  if (mode != env::mode::readonly) {
     if (options.nested_transactions)
       flags &= ~MDBX_WRITEMAP;
     if (reclaiming.lifo)
@@ -2280,7 +2316,7 @@ env::reclaiming_options::reclaiming_options(MDBX_env_flags_t flags) noexcept
     : lifo((flags & MDBX_LIFORECLAIM) ? true : false) {}
 
 env::operate_options::operate_options(MDBX_env_flags_t flags) noexcept
-    : no_sticky_threads(((flags & (MDBX_NOSTICKYTHREADS | MDBX_EXCLUSIVE)) == MDBX_NOSTICKYTHREADS) ? true : false),
+    : no_sticky_threads((flags & MDBX_NOSTICKYTHREADS) ? true : false),
       nested_transactions((flags & (MDBX_WRITEMAP | MDBX_RDONLY)) ? false : true),
       exclusive((flags & MDBX_EXCLUSIVE) ? true : false), disable_readahead((flags & MDBX_NORDAHEAD) ? true : false),
       disable_clear_memory((flags & MDBX_NOMEMINIT) ? true : false),
@@ -2379,18 +2415,19 @@ env_managed &env_managed::operator=(env_managed &&other) noexcept {
     if (MDBX_UNLIKELY(handle_))
       MDBX_CXX20_UNLIKELY {
         assert(handle_ != other.handle_);
-        /* coverity[UNCAUGHT_EXCEPT] */
-        close();
+        /* best-effort release: never throw from a noexcept move-assignment
+         * */
+        (void)::mdbx_env_close(handle_);
       }
-    inherited::operator=(std::move(other));
+    inherited::operator=(static_cast<env &&>(std::move(other)));
   }
   return *this;
 }
 
 __cold env_managed::~env_managed() {
   if (MDBX_UNLIKELY(handle_))
-    /* coverity[UNCAUGHT_EXCEPT] */
-    MDBX_CXX20_UNLIKELY error::success_or_throw(::mdbx_env_close(handle_));
+    /* best-effort release: never throw from a destructor */
+    (void)::mdbx_env_close(handle_);
 }
 
 __cold void env_managed::close(bool dont_sync) {
@@ -2398,11 +2435,23 @@ __cold void env_managed::close(bool dont_sync) {
   switch (rc.code()) {
   case MDBX_EBADSIGN:
     MDBX_CXX20_UNLIKELY handle_ = nullptr;
-    __fallthrough /* fall through */;
-  default:
     MDBX_CXX20_UNLIKELY rc.throw_exception();
+    return;
+  case MDBX_BUSY:
+    /* the environment is not released on MDBX_BUSY: keep the handle valid
+     * so a retry from the owner thread is possible */
+    MDBX_CXX20_UNLIKELY rc.throw_exception();
+    return;
   case MDBX_SUCCESS:
     MDBX_CXX20_LIKELY handle_ = nullptr;
+    return;
+  default:
+    /* mdbx_env_close_ex() releases the environment on every path after the
+     * signature CAS, including error returns from sync/fstat or env_close():
+     * null the handle before throwing to keep the destructor from re-entering
+     * the freed object */
+    MDBX_CXX20_UNLIKELY handle_ = nullptr;
+    MDBX_CXX20_UNLIKELY rc.throw_exception();
   }
 }
 
@@ -2482,6 +2531,45 @@ __cold env_managed::env_managed(const MDBX_STD_FILESYSTEM_PATH &pathname, const 
 
 //------------------------------------------------------------------------------
 
+__cold env_managed env_managed::open_for_recovery(const char *pathname, unsigned target_meta, bool writeable,
+                                                  unsigned max_maps) {
+  env_managed result(create_env());
+  if (max_maps > 0)
+    error::success_or_throw(::mdbx_env_set_maxdbs(result.handle_, max_maps));
+  error::success_or_throw(::mdbx_env_open_for_recovery(result.handle_, pathname, target_meta, writeable));
+  return result;
+}
+
+__cold env_managed env_managed::open_for_recovery(const ::std::string &pathname, unsigned target_meta, bool writeable,
+                                                  unsigned max_maps) {
+  return open_for_recovery(pathname.c_str(), target_meta, writeable, max_maps);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+__cold env_managed env_managed::open_for_recovery(const wchar_t *pathname, unsigned target_meta, bool writeable,
+                                                  unsigned max_maps) {
+  env_managed result(create_env());
+  if (max_maps > 0)
+    error::success_or_throw(::mdbx_env_set_maxdbs(result.handle_, max_maps));
+  error::success_or_throw(::mdbx_env_open_for_recoveryW(result.handle_, pathname, target_meta, writeable));
+  return result;
+}
+
+__cold env_managed env_managed::open_for_recovery(const ::std::wstring &pathname, unsigned target_meta, bool writeable,
+                                                  unsigned max_maps) {
+  return open_for_recovery(pathname.c_str(), target_meta, writeable, max_maps);
+}
+#endif /* Windows */
+
+#ifdef MDBX_STD_FILESYSTEM_PATH
+__cold env_managed env_managed::open_for_recovery(const MDBX_STD_FILESYSTEM_PATH &pathname, unsigned target_meta,
+                                                  bool writeable, unsigned max_maps) {
+  return open_for_recovery(pathname.native(), target_meta, writeable, max_maps);
+}
+#endif /* MDBX_STD_FILESYSTEM_PATH */
+
+//------------------------------------------------------------------------------
+
 void cursor_managed::close() {
   error::success_or_throw(::mdbx_cursor_close2(handle_));
   handle_ = nullptr;
@@ -2498,18 +2586,19 @@ cursor_managed &cursor_managed::operator=(cursor_managed &&other) noexcept {
     if (MDBX_UNLIKELY(handle_))
       MDBX_CXX20_UNLIKELY {
         assert(handle_ != other.handle_);
-        /* coverity[UNCAUGHT_EXCEPT] */
-        close();
+        /* best-effort release: never throw from a noexcept move-assignment
+         * */
+        (void)::mdbx_cursor_close2(handle_);
       }
-    inherited::operator=(std::move(other));
+    inherited::operator=(static_cast<cursor &&>(std::move(other)));
   }
   return *this;
 }
 
 cursor_managed::~cursor_managed() {
   if (handle_)
-    /* coverity[UNCAUGHT_EXCEPT] */
-    error::success_or_throw(::mdbx_cursor_close2(handle_));
+    /* best-effort release: never throw from a destructor */
+    (void)::mdbx_cursor_close2(handle_);
 }
 
 //------------------------------------------------------------------------------
@@ -2530,18 +2619,19 @@ txn_managed &txn_managed::operator=(txn_managed &&other) noexcept {
     if (MDBX_UNLIKELY(handle_))
       MDBX_CXX20_UNLIKELY {
         assert(handle_ != other.handle_);
-        /* coverity[UNCAUGHT_EXCEPT] */
-        abort();
+        /* best-effort release: never throw from a noexcept move-assignment
+         * */
+        (void)::mdbx_txn_abort(handle_);
       }
-    inherited::operator=(std::move(other));
+    inherited::operator=(static_cast<txn &&>(std::move(other)));
   }
   return *this;
 }
 
 txn_managed::~txn_managed() {
   if (MDBX_UNLIKELY(handle_))
-    /* coverity[UNCAUGHT_EXCEPT] */
-    MDBX_CXX20_UNLIKELY error::success_or_throw(::mdbx_txn_abort(handle_));
+    /* best-effort release: never throw from a destructor */
+    (void)::mdbx_txn_abort(handle_);
 }
 
 void txn_managed::abort() { abort(nullptr); }
@@ -2553,6 +2643,9 @@ bool txn_managed::checkpoint() { return checkpoint(nullptr); }
 void txn_managed::commit_embark_read() { commit_embark_read(nullptr); }
 
 void txn_managed::abort(finalization_latency *latency) {
+  if (handle_ && (::mdbx_txn_flags(handle_) & MDBX_TXN_HAS_CHILD))
+    /* the C API would also abort and free the child, which a txn_managed may still own */
+    MDBX_CXX20_UNLIKELY error::throw_exception(MDBX_BAD_TXN);
   const error err = static_cast<MDBX_error_t>(::mdbx_txn_abort_ex(handle_, latency));
   if (MDBX_LIKELY(err.code() != MDBX_THREAD_MISMATCH))
     /* do not reset the handle in case of errors that do not change the transaction state. */
@@ -2562,20 +2655,32 @@ void txn_managed::abort(finalization_latency *latency) {
 }
 
 void txn_managed::commit(finalization_latency *latency) {
+  if (handle_ && (::mdbx_txn_flags(handle_) & MDBX_TXN_HAS_CHILD))
+    /* the C API would also commit and free the child, which a txn_managed may still own */
+    MDBX_CXX20_UNLIKELY error::throw_exception(MDBX_BAD_TXN);
+  const bool was_errored = (::mdbx_txn_flags(handle_) & MDBX_TXN_ERROR) != 0;
   const error err = static_cast<MDBX_error_t>(::mdbx_txn_commit_ex(handle_, latency));
   if (MDBX_LIKELY(err.code() != MDBX_THREAD_MISMATCH))
     /* do not reset the handle in case of errors that do not change the transaction state. */
     MDBX_CXX20_LIKELY handle_ = nullptr;
-  if (MDBX_UNLIKELY(err.code() != MDBX_SUCCESS))
+  if (MDBX_UNLIKELY(err.code() != MDBX_SUCCESS)) {
+    /* MDBX_RESULT_TRUE: aborted instead of committed, either due to previous errors
+     * or as an empty transaction with MDBX_NOSUCCESS_PURE_COMMIT */
+    if (err.code() == MDBX_RESULT_TRUE) {
+      if (!was_errored)
+        return;
+      error::throw_exception(MDBX_BAD_TXN);
+    }
     MDBX_CXX20_UNLIKELY err.throw_exception();
+  }
 }
 
 bool txn_managed::checkpoint(finalization_latency *latency) {
   const error err = static_cast<MDBX_error_t>(::mdbx_txn_checkpoint(handle_, MDBX_TXN_NOWEAKING, latency));
   if (MDBX_UNLIKELY(err.is_failure())) {
-    if (err.code() != MDBX_THREAD_MISMATCH && err.code() != MDBX_EINVAL)
+    if (err.code() != MDBX_THREAD_MISMATCH && err.code() != MDBX_EINVAL && err.code() != MDBX_BAD_TXN)
       /* do not reset the handle in case of errors that do not change the transaction state,
-       * including MDBX_EINVAL here. */
+       * including MDBX_EINVAL and MDBX_BAD_TXN here. */
       handle_ = nullptr;
     MDBX_CXX20_UNLIKELY err.throw_exception();
   }
@@ -2587,8 +2692,13 @@ void txn_managed::commit_embark_read(finalization_latency *latency) {
 }
 
 bool txn_managed::amend(bool dont_wait) {
-  return !error::boolean_or_throw(::mdbx_txn_amend(
-      handle_, &handle_, dont_wait ? MDBX_TXN_READWRITE | MDBX_TXN_TRY : MDBX_TXN_READWRITE, handle_->userctx));
+  error::throw_on_nullptr(handle_, MDBX_BAD_TXN);
+  const int err = ::mdbx_txn_amend(
+      handle_, &handle_, dont_wait ? MDBX_TXN_READWRITE | MDBX_TXN_TRY : MDBX_TXN_READWRITE, handle_->userctx);
+  if (dont_wait && err == MDBX_BUSY)
+    /* documented: `false` if the read-only transaction still continues */
+    return false;
+  return !error::boolean_or_throw(err);
 }
 
 //------------------------------------------------------------------------------
@@ -2710,7 +2820,7 @@ void cursor::update_current(const slice &value) {
   update(key, value);
 }
 
-slice cursor::reverse_current(size_t value_length) {
+slice cursor::reserve_current(size_t value_length) {
   default_buffer holder;
   auto key = current().key;
   if (error::boolean_or_throw(mdbx_is_dirty(handle_->txn, key.iov_base)))
@@ -2938,6 +3048,14 @@ __cold ::std::ostream &operator<<(::std::ostream &out, const MDBX_debug_flags_t 
   }
   if (it & MDBX_DBG_LEGACY_OVERLAP) {
     out << delimiter << "DBG_LEGACY_OVERLAP";
+    delimiter = comma;
+  }
+  if (it & MDBX_DBG_DONT_UPGRADE) {
+    out << delimiter << "MDBX_DBG_DONT_UPGRADE";
+    delimiter = comma;
+  }
+  if (it & MDBX_DBG_ERR) {
+    out << delimiter << "MDBX_DBG_ERR";
     delimiter = comma;
   }
   if (delimiter != comma)

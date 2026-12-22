@@ -745,3 +745,32 @@ func TestEnv_SetDebugCallback(t *testing.T) {
 		t.Fatalf("debug logger: %v\n%s", err, out)
 	}
 }
+
+func TestEnv_OpenReadonlyDataFile(t *testing.T) {
+	path := t.TempDir()
+	env, err := NewEnv(Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Open(path, 0, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(path, "mdbx.dat"), 0400); err != nil {
+		t.Fatal(err)
+	}
+
+	env, err = NewEnv(Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close()
+	if err := env.Open(path, Readonly, 0644); err != nil {
+		t.Fatalf("read-only open of a read-only data file: %v", err)
+	}
+	if err := env.View(func(*Txn) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
