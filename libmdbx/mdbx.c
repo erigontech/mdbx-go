@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -348,8 +348,9 @@ MDBX_MAYBE_UNUSED static __always_inline uint32_t atomic_add32(mdbx_atomic_uint3
 #define atomic_sub32(p, v) atomic_add32(p, 0 - (v))
 
 /* Word-size atomic helpers (mdbx_atomic_size_t): 32-bit RMW on 32-bit
- * platforms, 64-bit on 64-bit ones. Used by the probe-bus counters. */
-MDBX_MAYBE_UNUSED static __always_inline size_t atomic_store_size(mdbx_atomic_size_t *p, const size_t value,
+ * platforms, 64-bit on 64-bit ones. Used by the probe-bus counters and the
+ * shared clc slot length constraints. */
+MDBX_MAYBE_UNUSED static __always_inline size_t atomic_store_size(volatile mdbx_atomic_size_t *p, const size_t value,
                                                                   enum mdbx_memory_order order) {
 #ifdef MDBX_HAVE_C11ATOMICS
   atomic_store_explicit(MDBX_c11a_rw(size_t, p), value, mo_c11_store(order));
@@ -366,6 +367,34 @@ MDBX_MAYBE_UNUSED static __always_inline size_t atomic_load_size(const volatile 
   return atomic_load_explicit(MDBX_c11a_ro(size_t, p), mo_c11_load(order));
 #else  /* MDBX_HAVE_C11ATOMICS */
   const size_t value = p->weak;
+  osal_memory_fence(order, false);
+  return value;
+#endif /* MDBX_HAVE_C11ATOMICS */
+}
+
+/* Pointer-width atomic helpers (mdbx_atomic_uintptr_t), the mirrors of the
+ * size variants above for the atomically accessed pointer fields - a memory
+ * model may size pointers wider than size_t. */
+MDBX_MAYBE_UNUSED static __always_inline uintptr_t atomic_store_uintptr(volatile mdbx_atomic_uintptr_t *p,
+                                                                        const uintptr_t value,
+                                                                        enum mdbx_memory_order order) {
+  STATIC_ASSERT(sizeof(mdbx_atomic_uintptr_t) == sizeof(void *));
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_store_explicit(MDBX_c11a_rw(uintptr_t, p), value, mo_c11_store(order));
+#else  /* MDBX_HAVE_C11ATOMICS */
+  osal_memory_fence(order, true);
+  p->weak = value;
+#endif /* MDBX_HAVE_C11ATOMICS */
+  return value;
+}
+
+MDBX_MAYBE_UNUSED static __always_inline uintptr_t atomic_load_uintptr(const volatile mdbx_atomic_uintptr_t *p,
+                                                                       enum mdbx_memory_order order) {
+  STATIC_ASSERT(sizeof(mdbx_atomic_uintptr_t) == sizeof(void *));
+#ifdef MDBX_HAVE_C11ATOMICS
+  return atomic_load_explicit(MDBX_c11a_ro(uintptr_t, p), mo_c11_load(order));
+#else  /* MDBX_HAVE_C11ATOMICS */
+  const uintptr_t value = p->weak;
   osal_memory_fence(order, false);
   return value;
 #endif /* MDBX_HAVE_C11ATOMICS */
@@ -397,12 +426,24 @@ MDBX_MAYBE_UNUSED static __always_inline bool atomic_cas_size(mdbx_atomic_size_t
 #endif
 }
 
-MDBX_MAYBE_UNUSED static __always_inline size_t atomic_add_size(mdbx_atomic_size_t *p, size_t v) {
+/* The order argument follows the load/store helpers above, but only the C11
+ * leg honors it: there the relaxed order drops the seq_cst fence of the hot
+ * counting RMWs (the probe-bus counters, §8.4). Outside C11 atomics there is
+ * no relaxed RMW form - the __sync leg and the MSVC/Apple interlocked forms
+ * keep the full barrier as before. */
+MDBX_MAYBE_UNUSED static __always_inline size_t atomic_add_size(mdbx_atomic_size_t *p, size_t v,
+                                                                enum mdbx_memory_order order) {
 #ifdef MDBX_HAVE_C11ATOMICS
-  return atomic_fetch_add(MDBX_c11a_rw(size_t, p), v);
+  return atomic_fetch_add_explicit(MDBX_c11a_rw(size_t, p), v, mo_c11_rmw(order));
 #elif defined(__GNUC__) || defined(__clang__)
+  /* __atomic_fetch_add() exists only where C11 atomics are available, and
+   * __sync_fetch_and_add() has no relaxed form - this leg keeps the full
+   * barrier; the relaxed order is honored on the C11 leg only (the MSVC and
+   * Apple interlocked forms are full fences regardless). */
+  (void)order;
   return __sync_fetch_and_add(&p->weak, v);
 #elif defined(_MSC_VER)
+  (void)order /* no relaxed interlocked form, a full fence regardless */;
 #if MDBX_WORDBITS == 64
   STATIC_ASSERT(sizeof(size_t) == sizeof(uint64_t));
   return (size_t)_InterlockedExchangeAdd64((volatile __int64 *)&p->weak, (__int64)v);
@@ -411,6 +452,7 @@ MDBX_MAYBE_UNUSED static __always_inline size_t atomic_add_size(mdbx_atomic_size
   return (size_t)_InterlockedExchangeAdd((volatile long *)&p->weak, (long)v);
 #endif
 #elif defined(__APPLE__)
+  (void)order /* no relaxed interlocked form, a full fence regardless */;
 #if MDBX_WORDBITS == 64
   STATIC_ASSERT(sizeof(size_t) == sizeof(uint64_t));
   return (size_t)OSAtomicAdd64Barrier((int64_t)v, (volatile int64_t *)&p->weak);
@@ -422,8 +464,6 @@ MDBX_MAYBE_UNUSED static __always_inline size_t atomic_add_size(mdbx_atomic_size
 #error FIXME: Unsupported compiler
 #endif
 }
-
-#define atomic_sub_size(p, v) atomic_add_size(p, 0 - (v))
 
 MDBX_MAYBE_UNUSED static __always_inline uint64_t safe64_txnid_next(uint64_t txnid) {
   txnid += xMDBX_TXNID_STEP;
@@ -522,24 +562,17 @@ MDBX_MAYBE_UNUSED static __always_inline uint64_t safe64_read(const mdbx_atomic_
   return v;
 }
 
-#if 0 /* unused for now */
-MDBX_MAYBE_UNUSED static __always_inline bool safe64_is_valid(uint64_t v) {
-#if MDBX_WORDBITS >= 64
-  return v < SAFE64_INVALID_THRESHOLD;
-#else
-  return (v >> 32) != UINT32_MAX;
-#endif /* MDBX_WORDBITS */
-}
-
-MDBX_MAYBE_UNUSED static __always_inline bool
- safe64_is_valid_ptr(const mdbx_atomic_uint64_t *p) {
+/* The valid-pointer form of the threshold check: a single word-width load
+ * (the high half only on the 32-bit legs), unlike a plain split read of the
+ * whole value. Used for the parked/liveness thresholds of the reader slots,
+ * next to the safe64_read() of the same words. */
+MDBX_MAYBE_UNUSED static __always_inline bool safe64_is_valid_ptr(const mdbx_atomic_uint64_t *p) {
 #if MDBX_64BIT_ATOMIC
   return atomic_load64(p, mo_AcquireRelease) < SAFE64_INVALID_THRESHOLD;
 #else
   return atomic_load32(&p->high, mo_AcquireRelease) != UINT32_MAX;
 #endif /* MDBX_64BIT_ATOMIC */
 }
-#endif /* unused for now */
 
 /* non-atomic write with safety for reading a half-updated value */
 MDBX_MAYBE_UNUSED static __always_inline void safe64_update(mdbx_atomic_uint64_t *p, const uint64_t v) {
@@ -932,12 +965,28 @@ typedef struct search_foliage_result {
 typedef size_t (*MDBX_search_branch)(const MDBX_cursor *mc, const MDBX_val *key);
 typedef sfr_t (*MDBX_search_foliage)(MDBX_cursor *mc, const MDBX_val *key);
 
-/* Comparing/ordering and length constraints */
+/* Comparing/ordering and length constraints.
+ *
+ * The instances of the shared kvx-table (env->kvs[dbi].clc) are read by
+ * arbitrary threads, while lmin/lmax and the search methods are narrowed
+ * from the search hot path (tree_search_*_configure(), the page checks,
+ * the cursor setup) by relaxed-atomic stores. Every narrowing is
+ * idempotent within a configuration, and each store site is guarded by
+ * the fallback checks (the key length within [lmin, lmax], the
+ * ordinal == lmin == lmax equality, the dupfix_size against the current
+ * bounds). So an observer facing a torn or stale pair either fails the
+ * guard - which only re-triggers the lazy re-specialization - or passes
+ * benignly: the search itself re-verifies the page content, a false pass
+ * is an empty search. The specialized dispatch is granted only under the
+ * observer's own page width (the ordinal taken from the page the
+ * observer reads), which a torn pair does not forge into an invalid
+ * comparator. The relaxed order suffices: no other data depends on the
+ * stores' visibility order. */
 typedef struct clc {
-  MDBX_cmp_func cmp; /* comparator */
-  size_t lmin, lmax; /* min/max length constraints */
-  MDBX_search_branch search_branch;
-  MDBX_search_foliage search_foliage;
+  MDBX_cmp_func cmp;             /* comparator */
+  mdbx_atomic_size_t lmin, lmax; /* min/max length constraints */
+  mdbx_atomic_uintptr_t search_branch;
+  mdbx_atomic_uintptr_t search_foliage;
   void *reserve_node_add;
   void *reserve_node_del;
 } clc_t;
@@ -1561,6 +1610,24 @@ MDBX_MAYBE_UNUSED static void static_checks(void) {
 
 #ifndef __cplusplus
 
+/* The shared-slot search methods are stored as relaxed-atomic pointer-width
+ * values and cast back at dispatch (see the benign-race invariant at
+ * struct clc above). The function-to-integer cast is implementation-defined
+ * but standard-legal (C11 6.3.2.3p6); the ISO-forbidden function-to-object
+ * conversion is not taken. */
+static inline MDBX_search_branch clc_get_search_branch(const volatile clc_t *clc) {
+  return (MDBX_search_branch)atomic_load_uintptr(&clc->search_branch, mo_Relaxed);
+}
+static inline void clc_set_search_branch(volatile clc_t *clc, MDBX_search_branch fn) {
+  atomic_store_uintptr(&clc->search_branch, (uintptr_t)fn, mo_Relaxed);
+}
+static inline MDBX_search_foliage clc_get_search_foliage(const volatile clc_t *clc) {
+  return (MDBX_search_foliage)atomic_load_uintptr(&clc->search_foliage, mo_Relaxed);
+}
+static inline void clc_set_search_foliage(volatile clc_t *clc, MDBX_search_foliage fn) {
+  atomic_store_uintptr(&clc->search_foliage, (uintptr_t)fn, mo_Relaxed);
+}
+
 /* Internal prototypes */
 
 MDBX_INTERNAL int MDBX_PRINTF_ARGS(2, 3) bad_page(const page_t *mp, const char *fmt, ...);
@@ -1727,11 +1794,11 @@ enum page_search_flags {
 MDBX_INTERNAL int __must_check_result tree_search(MDBX_cursor *mc, const MDBX_val *key, int flags);
 
 static inline size_t tree_search_branch(const MDBX_cursor *mc, const MDBX_val *key) {
-  return mc->clc->k.search_branch(mc, key);
+  return clc_get_search_branch(&mc->clc->k)(mc, key);
 }
 
 static inline sfr_t tree_search_foliage(MDBX_cursor *mc, const MDBX_val *key) {
-  return mc->clc->k.search_foliage(mc, key);
+  return clc_get_search_foliage(&mc->clc->k)(mc, key);
 }
 
 MDBX_INTERNAL int tree_cutoff_twig(MDBX_cursor *mc, const pgno_t pgno, size_t deep, txnid_t parent_txnid,
@@ -2054,8 +2121,8 @@ MDBX_INTERNAL size_t tree_search_branch_configure(const MDBX_cursor *mc, const M
 MDBX_INTERNAL sfr_t tree_search_foliage_configure(MDBX_cursor *mc, const MDBX_val *key);
 
 static inline void clc_reset_methods(volatile clc_t *clc) {
-  clc->search_branch = tree_search_branch_configure;
-  clc->search_foliage = tree_search_foliage_configure;
+  clc_set_search_branch(clc, tree_search_branch_configure);
+  clc_set_search_foliage(clc, tree_search_foliage_configure);
 }
 
 /* valid flags for mdbx_node_add() */
@@ -2233,6 +2300,7 @@ MDBX_INTERNAL struct dbi_snap_result dbi_snap(const MDBX_env *env, const size_t 
 
 MDBX_INTERNAL int dbi_update(MDBX_txn *txn, bool commit);
 
+/* 0 for an unimported slot - the dbi-state-shape-of-unimported-slot lemma of docs/engineering/libmdbx-invariants.md */
 static inline uint8_t dbi_state(const MDBX_txn *txn, const size_t dbi) {
   STATIC_ASSERT((int)DBI_DIRTY == MDBX_DBI_DIRTY && (int)DBI_STALE == MDBX_DBI_STALE &&
                 (int)DBI_FRESH == MDBX_DBI_FRESH && (int)DBI_CREAT == MDBX_DBI_CREAT);
@@ -2490,7 +2558,7 @@ static inline bool check_table_flags(unsigned flags) {
 
 MDBX_MAYBE_UNUSED static inline int tbl_setup_ifneed(const MDBX_env *env, volatile kvx_t *const kvx,
                                                      const tree_t *const db) {
-  return likely(kvx->clc.v.lmax) ? MDBX_SUCCESS : tbl_setup(env, kvx, db);
+  return likely(atomic_load_size(&kvx->clc.v.lmax, mo_Relaxed)) ? MDBX_SUCCESS : tbl_setup(env, kvx, db);
 }
 
 MDBX_MAYBE_UNUSED static inline int tbl_refresh_absent2baddbi(MDBX_txn *txn, size_t dbi) {
@@ -2541,8 +2609,9 @@ typedef struct alignkey {
 
 static inline int check_key(const MDBX_cursor *mc, const MDBX_val *key, alignkey_t *alignkey) {
   /* coverity[logical_vs_bitwise] */
-  if (unlikely(key->iov_len < mc->clc->k.lmin ||
-               (key->iov_len > mc->clc->k.lmax && (mc->clc->k.lmin == mc->clc->k.lmax))))
+  const size_t k_lmin = atomic_load_size(&mc->clc->k.lmin, mo_Relaxed);
+  const size_t k_lmax = atomic_load_size(&mc->clc->k.lmax, mo_Relaxed);
+  if (unlikely(key->iov_len < k_lmin || (key->iov_len > k_lmax && (k_lmin == k_lmax))))
     return MDBX_BAD_VALSIZE;
 
   alignkey->key = *key;
@@ -8463,6 +8532,9 @@ int osal_pread(mdbx_filehandle_t fd, void *buf, size_t bytes, uint64_t offset) {
 }
 
 int osal_pwrite(mdbx_filehandle_t fd, const void *buf, size_t bytes, uint64_t offset) {
+  /* testing: the data-transfer volume of the write-call leg, see
+   * docs/engineering/io-durability.md (@anchor:io-budget-workload) */
+  MPROBE_COLLECT(osal_pwrite_bytes, bytes);
   while (true) {
     STATIC_ASSERT_MSG(sizeof(off_t) >= sizeof(size_t), "libmdbx requires 64-bit file I/O on 64-bit systems");
     const intptr_t written = pwrite(fd, buf, likely(bytes <= MAX_IO_BYTES) ? bytes : MAX_IO_BYTES, offset);
@@ -8501,6 +8573,9 @@ int osal_pwritev(mdbx_filehandle_t fd, struct iovec *iov, size_t sgvcnt, uint64_
   size_t expected = 0;
   for (size_t i = 0; i < sgvcnt; ++i)
     expected += iov[i].iov_len;
+  /* testing: the data-transfer volume of the write-call leg, see
+   * docs/engineering/io-durability.md (@anchor:io-budget-workload) */
+  MPROBE_COLLECT(osal_pwritev_bytes, expected);
 #if !MDBX_HAVE_PWRITEV
   size_t written = 0;
   for (size_t i = 0; i < sgvcnt; ++i) {
@@ -8545,10 +8620,15 @@ int osal_dxb_write_stubv(const MDBX_env *env, struct iovec *iov, size_t sgvcnt, 
 }
 
 int osal_fsync(mdbx_filehandle_t fd, enum osal_syncmode_bits mode_bits) {
+  /* testing: one COLLECT site per primitive leg actually invoked, the syscall
+   * budget of docs/engineering/io-durability.md (@anchor:io-budget-posix-fd);
+   * the Windows classifier sites are msync_fsync_* of windows/osal-file.c */
 
 #if defined(__APPLE__) && MDBX_APPLE_SPEED_INSTEADOF_DURABILITY == MDBX_OSX_WANNA_DURABILITY
-  if (mode_bits & MDBX_SYNC_IODQ)
+  if (mode_bits & MDBX_SYNC_IODQ) {
+    MPROBE_COLLECT(osal_fsync_fullfsync, mode_bits);
     return likely(fcntl(fd, F_FULLFSYNC) != -1) ? MDBX_SUCCESS : errno;
+  }
 #endif /* MacOS */
 
   /* LY: This approach is always safe and without appreciable performance
@@ -8563,16 +8643,18 @@ int osal_fsync(mdbx_filehandle_t fd, enum osal_syncmode_bits mode_bits) {
       return MDBX_SUCCESS /* nothing to do */;
 #if defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
     case MDBX_SYNC_DATA:
+      MPROBE_COLLECT(osal_fsync_fdatasync, mode_bits);
       if (likely(fdatasync(fd) == 0))
         return MDBX_SUCCESS;
       break /* error */;
 #if defined(__linux__) || defined(__gnu_linux__)
     case MDBX_SYNC_SIZE:
       ASSERT(globals.linux_kernel_version >= 0x03060000);
-      return MDBX_SUCCESS;
+      return MDBX_SUCCESS /* no syscall: the size sync rides the kernel's writeback */;
 #endif /* Linux */
 #endif /* _POSIX_SYNCHRONIZED_IO > 0 */
     default:
+      MPROBE_COLLECT(osal_fsync_fsync, mode_bits);
       if (likely(fsync(fd) == 0))
         return MDBX_SUCCESS;
     }
@@ -8614,6 +8696,11 @@ int osal_is_pipe(mdbx_filehandle_t fd) {
 }
 
 int osal_fsetsize(mdbx_filehandle_t fd, const uint64_t length) {
+  /* testing: the size-change request of the creation/growth legs, see
+   * docs/engineering/io-durability.md (@anchor:io-budget-posix-fd); counts
+   * the osal_fsetsize() calls, the fallocate()/ftruncate() syscalls behind
+   * them are the strace level's own rows */
+  MPROBE_COLLECT(osal_fsetsize, length);
   STATIC_ASSERT_MSG(sizeof(off_t) >= sizeof(size_t), "libmdbx requires 64-bit file I/O on 64-bit systems");
 
 #if MDBX_USE_FALLOCATE
@@ -9441,10 +9528,20 @@ int osal_msync(const osal_mmap_t *map, size_t length, enum osal_syncmode_bits mo
   // if (mode_bits <= MDBX_SYNC_KICK)
   //   return MDBX_SUCCESS;
 #endif /* Linux */
+  /* testing: the mapped-transport legs of the syscall budget, see
+   * docs/engineering/io-durability.md (@anchor:io-budget-posix-writemap);
+   * the size leg's fsync() is otherwise invisible to any sync-class counter */
+  if (mode_bits & MDBX_SYNC_DATA)
+    MPROBE_COLLECT(osal_msync_ms_sync, mode_bits);
+  else
+    MPROBE_COLLECT(osal_msync_ms_async, mode_bits);
   if (msync(map->base, length, (mode_bits & MDBX_SYNC_DATA) ? MS_SYNC : MS_ASYNC))
     return errno;
-  if ((mode_bits & MDBX_SYNC_SIZE) && fsync(map->fd))
-    return errno;
+  if (mode_bits & MDBX_SYNC_SIZE) {
+    MPROBE_COLLECT(osal_msync_size_fsync, mode_bits);
+    if (fsync(map->fd))
+      return errno;
+  }
   return MDBX_SUCCESS;
 }
 
@@ -11103,8 +11200,13 @@ typedef struct compacting_context {
   volatile unsigned tail;
   uint8_t *write_buf[2];
   size_t write_len[2];
-  /* Error code.  Never cleared if set.  Both threads can set nonzero
-   * to fail the copy.  Not mutex-protected, expects atomic int. */
+  /* Error code.  Never cleared once set.  Either thread can set it nonzero
+   * to fail the copy.  The writer and every decision run under the condpair
+   * mutex; the main thread may also read this volatile field without it (the
+   * return of compacting_toggle_write_buffers()) - the field is a volatile
+   * int, not an atomic, so the unlocked read is a formal race, benign: the
+   * under-mutex re-checks catch the error (an atomic upgrade is a separate
+   * decision). */
   volatile int error;
   mdbx_filehandle_t fd;
 } ctx_t;
@@ -11417,7 +11519,7 @@ __cold static int compacting_walk_tree(ctx_t *ctx, tree_t *tree) {
   cursor_couple_t couple;
   memset(&couple, 0, sizeof(couple));
   couple.inner.cursor.signature = ~cur_signature_live;
-  kvx_t kvx = {.clc = {.k = {.lmin = INT_MAX}, .v = {.lmin = INT_MAX}}};
+  kvx_t kvx = {.clc = {.k = {.lmin = {INT_MAX}}, .v = {.lmin = {INT_MAX}}}};
   int rc = cursor_init4walk(&couple, ctx->txn, tree, &kvx);
   if (unlikely(rc != MDBX_SUCCESS))
     return rc;
@@ -15419,10 +15521,19 @@ __cold int mdbx_reader_list(const MDBX_env *env, MDBX_reader_list_func func, voi
       const uint64_t tid = atomic_load64(&slot->tid, mo_Relaxed);
       const pgno_t pages_used = atomic_load32(&slot->snapshot_pages_used, mo_Relaxed);
       const uint64_t reader_pages_retired = atomic_load64(&slot->snapshot_pages_retired, mo_Relaxed);
-      if (unlikely(txnid != safe64_read(&slot->txnid) || pid != atomic_load_pid(&slot->pid, mo_AcquireRelease) ||
-                   tid != atomic_load64(&slot->tid, mo_Relaxed) ||
-                   pages_used != atomic_load32(&slot->snapshot_pages_used, mo_Relaxed) ||
-                   reader_pages_retired != atomic_load64(&slot->snapshot_pages_retired, mo_Relaxed)))
+      /* The acquire re-reads of the data fields precede the final acquire re-read of the
+       * txnid - the `mvcc_snapshot_oldest_rw()` shape: an acquire read of the fresh data
+       * synchronizes with the publication's release-stores of the data fields (C11
+       * 5.1.2.4p11), so the publication's marker happens-before the final txnid re-read
+       * (5.1.2.4p22) and a stale-but-valid txnid cannot pair with fresh data - the equality
+       * checks then force the re-read of the slot instead of passing a torn pair to the
+       * user's callback; the lemma `@anchor:reader-slot-double-read-validation-fence`
+       * (docs/engineering/libmdbx-invariants.md) states the rule. */
+      if (unlikely(pid != atomic_load_pid(&slot->pid, mo_AcquireRelease) ||
+                   tid != atomic_load64(&slot->tid, mo_AcquireRelease) ||
+                   pages_used != atomic_load32(&slot->snapshot_pages_used, mo_AcquireRelease) ||
+                   reader_pages_retired != atomic_load64(&slot->snapshot_pages_retired, mo_AcquireRelease) ||
+                   txnid != safe64_read(&slot->txnid)))
         goto retry_reader;
 
       eASSERT0(env, txnid > 0);
@@ -15512,8 +15623,8 @@ __cold int mdbx_thread_unregister(const MDBX_env *env) {
                slot->tid.weak != osal_thread_self()))
     return LOG_IFERR(MDBX_BAD_RSLOT);
 
-  eASSERT0(env, slot->txnid.weak >= SAFE64_INVALID_THRESHOLD);
-  if (unlikely(slot->txnid.weak < SAFE64_INVALID_THRESHOLD))
+  eASSERT0(env, !safe64_is_valid_ptr(&slot->txnid));
+  if (unlikely(safe64_is_valid_ptr(&slot->txnid)))
     return LOG_IFERR(MDBX_BUSY) /* transaction is still active */;
 
   atomic_store32(&slot->pid, 0, mo_Relaxed);
@@ -15598,10 +15709,13 @@ __cold int mdbx_gc_info(MDBX_txn *txn, MDBX_gc_info_t *info, size_t bytes, MDBX_
 
   const volatile lck_t *const lck = txn->env->lck;
   if (lck) {
+    /* Best-effort stabilization of the diagnostic values: the writers store
+     * plain monotonic maxima with no release, so this loop is only a
+     * repeat-until-stable heuristic - a mixed pair is possible on weakly
+     * ordered CPUs and is harmless (diagnostics only). */
     do {
       info->max_reader_lag = lck->pgops.gc_prof.max_reader_lag;
       info->max_retained_pages = lck->pgops.gc_prof.max_retained_pages;
-      osal_memory_fence(mo_AcquireRelease, false);
     } while (unlikely(info->max_reader_lag != lck->pgops.gc_prof.max_reader_lag ||
                       info->max_retained_pages != lck->pgops.gc_prof.max_retained_pages));
   }
@@ -16324,7 +16438,6 @@ __hot MDBX_cache_result_t mdbx_cache_get(const MDBX_txn *txn, MDBX_dbi dbi, cons
 
       if (likely(safe64_reset_compare((mdbx_atomic_uint64_t *)&entry->last_confirmed_txnid, snap))) {
         entry->trunk_txnid = 0;
-        osal_fence_producer();
         entry->offset = local.offset;
         entry->length = local.length;
         entry->trunk_txnid = local.trunk_txnid;
@@ -16927,7 +17040,8 @@ static size_t default_presync_threshold_bytes(const MDBX_env *env) {
 }
 
 void lck_options_init_defaults(MDBX_env *env, lck_t *lck) {
-  lck->presync_threshold.weak = (pgno_t)bytes_ceil2os_pgno(env, default_presync_threshold_bytes(env));
+  atomic_store32(&lck->presync_threshold, (uint32_t)bytes_ceil2os_pgno(env, default_presync_threshold_bytes(env)),
+                 mo_Relaxed);
 }
 
 void env_options_init(MDBX_env *env) {
@@ -17025,7 +17139,7 @@ __cold int mdbx_env_set_option(MDBX_env *env, const MDBX_option_t option, uint64
        * different threshold than the requested one (sync-bytes-threshold-truncation) */
       return LOG_IFERR(MDBX_EINVAL);
     value = bytes2pgno(env, (size_t)value + env->ps - 1);
-    if ((uint32_t)value != atomic_load32(&env->lck->autosync_threshold, mo_AcquireRelease) &&
+    if ((uint32_t)value != atomic_load32(&env->lck->autosync_threshold, mo_Relaxed) &&
         atomic_store32(&env->lck->autosync_threshold, (uint32_t)value, mo_Relaxed)
         /* Дергаем sync(force=off) только если задано новое не-нулевое значение
          * и мы вне транзакции */
@@ -17046,7 +17160,7 @@ __cold int mdbx_env_set_option(MDBX_env *env, const MDBX_option_t option, uint64
     if (unlikely(value > UINT32_MAX))
       return LOG_IFERR(MDBX_EINVAL);
     value = osal_16dot16_to_monotime((uint32_t)value);
-    if (value != atomic_load64(&env->lck->autosync_period, mo_AcquireRelease) &&
+    if (value != atomic_load64(&env->lck->autosync_period, mo_Relaxed) &&
         atomic_store64(&env->lck->autosync_period, value, mo_Relaxed)
         /* Дергаем sync(force=off) только если задано новое не-нулевое значение
          * и мы вне транзакции */
@@ -17306,11 +17420,13 @@ __cold int mdbx_env_set_option(MDBX_env *env, const MDBX_option_t option, uint64
     if (!env->lck)
       err = MDBX_EPERM;
     else if (value == /* default */ UINT64_MAX)
-      env->lck->presync_threshold.weak = (uint32_t)bytes_ceil2os_pgno(env, default_presync_threshold_bytes(env));
+      atomic_store32(&env->lck->presync_threshold,
+                     (uint32_t)bytes_ceil2os_pgno(env, default_presync_threshold_bytes(env)), mo_Relaxed);
     else if (value > UINT32_C(0x80000000))
       err = MDBX_EINVAL;
     else
-      env->lck->presync_threshold.weak = (uint32_t)max_unsigned(bytes_ceil2os_pgno(env, (size_t)value), 1);
+      atomic_store32(&env->lck->presync_threshold, (uint32_t)max_unsigned(bytes_ceil2os_pgno(env, (size_t)value), 1),
+                     mo_Relaxed);
     break;
 
   case MDBX_opt_shrink_retry_period:
@@ -17435,7 +17551,7 @@ __cold int mdbx_env_get_option(const MDBX_env *env, const MDBX_option_t option, 
     break;
 
   case MDBX_opt_presync_threshold:
-    *pvalue = env->lck ? pgno2bytes(env, env->lck->presync_threshold.weak) : 0;
+    *pvalue = env->lck ? pgno2bytes(env, atomic_load32(&env->lck->presync_threshold, mo_Relaxed)) : 0;
     break;
 
   case MDBX_opt_shrink_retry_period:
@@ -18535,10 +18651,16 @@ retry:
 bailout:
   if (clone) {
     if (published && clone->ro.slot && (clone->flags & MDBX_TXN_FINISHED)) {
-      /* txn_ro_clone() has published the snapshot (and the parking) in the slot */
-      atomic_store32(&clone->ro.slot->snapshot_pages_used, 0, mo_Relaxed);
-      atomic_store64(&clone->ro.slot->snapshot_pages_retired, 0, mo_Relaxed);
+      /* txn_ro_clone() has published the snapshot (and the parking) in the slot;
+       * marker-first unpublish: the UINT64_MAX marker goes first and the zeros are
+       * release-stores, so a reader that acquires the fresh zeros cannot anchor the
+       * stale-but-valid txnid; on TSO the zeros cannot become visible before the marker for the
+       * engine's validating consumers. The same shape as the rollback in txn_ro_clone() and the
+       * lemma `@anchor:reader-slot-double-read-validation-fence`
+       * (docs/engineering/libmdbx-invariants.md) */
       safe64_reset(&clone->ro.slot->txnid, true);
+      atomic_store32(&clone->ro.slot->snapshot_pages_used, 0, mo_AcquireRelease);
+      atomic_store64(&clone->ro.slot->snapshot_pages_retired, 0, mo_AcquireRelease);
       if (clone->flags & MDBX_TXN_PARKED)
         atomic_store64(&clone->ro.slot->tid, clone->owner, mo_AcquireRelease);
       clone->flags &= ~(MDBX_TXN_PARKED | MDBX_TXN_AUTOUNPARK);
@@ -18945,8 +19067,10 @@ int mdbx_put(MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val *key, MDBX_val *data, M
            * otherwise a size error would return MDBX_BAD_VALSIZE with all the
            * values already gone and the transaction still committable
            *. */
-          if (unlikely(key->iov_len > cx.outer.clc->k.lmax || key->iov_len < cx.outer.clc->k.lmin ||
-                       data->iov_len > cx.outer.clc->v.lmax || data->iov_len < cx.outer.clc->v.lmin)) {
+          if (unlikely(key->iov_len > atomic_load_size(&cx.outer.clc->k.lmax, mo_Relaxed) ||
+                       key->iov_len < atomic_load_size(&cx.outer.clc->k.lmin, mo_Relaxed) ||
+                       data->iov_len > atomic_load_size(&cx.outer.clc->v.lmax, mo_Relaxed) ||
+                       data->iov_len < atomic_load_size(&cx.outer.clc->v.lmin, mo_Relaxed))) {
             /* the cursor couple is already registered in txn->cursors[dbi],
              * so it must be unregistered before leaving
              * (cursor-couple-must-be-unregistered-before-bailout) */
@@ -21781,16 +21905,22 @@ __hot int cursor_put(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsig
     mc->tree->root = npr.page->pgno;
     mc->tree->height++;
     if (mc->tree->flags & MDBX_INTEGERKEY) {
-      ASSERT(key->iov_len >= mc->clc->k.lmin && key->iov_len <= mc->clc->k.lmax);
-      mc->clc->k.lmin = mc->clc->k.lmax = key->iov_len;
+      ASSERT(key->iov_len >= atomic_load_size(&mc->clc->k.lmin, mo_Relaxed) &&
+             key->iov_len <= atomic_load_size(&mc->clc->k.lmax, mo_Relaxed));
+      atomic_store_size(&mc->clc->k.lmin, key->iov_len, mo_Relaxed);
+      atomic_store_size(&mc->clc->k.lmax, key->iov_len, mo_Relaxed);
     }
     if (mc->tree->flags & (MDBX_INTEGERDUP | MDBX_DUPFIXED)) {
-      ASSERT(data->iov_len >= mc->clc->v.lmin && data->iov_len <= mc->clc->v.lmax);
+      ASSERT(data->iov_len >= atomic_load_size(&mc->clc->v.lmin, mo_Relaxed) &&
+             data->iov_len <= atomic_load_size(&mc->clc->v.lmax, mo_Relaxed));
       ASSERT(mc->subcur != nullptr);
-      mc->tree->dupfix_size = /* mc->subcur->nested_tree.dupfix_size = */
-          (unsigned)(mc->clc->v.lmin = mc->clc->v.lmax = data->iov_len);
-      cASSERT0(mc, mc->clc->v.lmin == mc->subcur->cursor.clc->k.lmin);
-      cASSERT0(mc, mc->clc->v.lmax == mc->subcur->cursor.clc->k.lmax);
+      atomic_store_size(&mc->clc->v.lmin, data->iov_len, mo_Relaxed);
+      atomic_store_size(&mc->clc->v.lmax, data->iov_len, mo_Relaxed);
+      mc->tree->dupfix_size = /* mc->subcur->nested_tree.dupfix_size = */ (unsigned)data->iov_len;
+      cASSERT0(mc, atomic_load_size(&mc->clc->v.lmin, mo_Relaxed) ==
+                       atomic_load_size(&mc->subcur->cursor.clc->k.lmin, mo_Relaxed));
+      cASSERT0(mc, atomic_load_size(&mc->clc->v.lmax, mo_Relaxed) ==
+                       atomic_load_size(&mc->subcur->cursor.clc->k.lmax, mo_Relaxed));
       if (mc->flags & z_inner)
         npr.page->flags |= P_DUPFIX;
     }
@@ -22457,9 +22587,12 @@ int cursor_check_multiple(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, 
 __hot int cursor_put_checklen(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *data, unsigned flags) {
   cASSERT0(mc, (mc->flags & z_inner) == 0);
   /* @anchor: cursor-put-checklen-key-size */
-  if (unlikely(key->iov_len > mc->clc->k.lmax || key->iov_len < mc->clc->k.lmin))
+  const size_t k_lmin = atomic_load_size(&mc->clc->k.lmin, mo_Relaxed);
+  const size_t k_lmax = atomic_load_size(&mc->clc->k.lmax, mo_Relaxed);
+  if (unlikely(key->iov_len > k_lmax || key->iov_len < k_lmin))
     return MDBX_BAD_VALSIZE;
-  if (unlikely(data->iov_len > mc->clc->v.lmax || data->iov_len < mc->clc->v.lmin))
+  if (unlikely(data->iov_len > atomic_load_size(&mc->clc->v.lmax, mo_Relaxed) ||
+               data->iov_len < atomic_load_size(&mc->clc->v.lmin, mo_Relaxed)))
     return MDBX_BAD_VALSIZE;
 
   uint64_t aligned_keybytes, aligned_databytes;
@@ -22482,8 +22615,10 @@ __hot int cursor_put_checklen(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *da
     } else
       return MDBX_BAD_VALSIZE;
 
-    if (unlikely(mc->clc->k.lmin != mc->clc->k.lmax))
-      mc->clc->k.lmin = mc->clc->k.lmax = key->iov_len;
+    if (unlikely(k_lmin != k_lmax)) {
+      atomic_store_size(&mc->clc->k.lmin, key->iov_len, mo_Relaxed);
+      atomic_store_size(&mc->clc->k.lmax, key->iov_len, mo_Relaxed);
+    }
   }
   if (mc->tree->flags & MDBX_INTEGERDUP) {
     if (data->iov_len == 8) {
@@ -22513,8 +22648,10 @@ __hot int cursor_put_checklen(MDBX_cursor *mc, const MDBX_val *key, MDBX_val *da
       }
     } else
       return MDBX_BAD_VALSIZE;
-    if (unlikely(mc->clc->v.lmin != mc->clc->v.lmax))
-      mc->clc->v.lmin = mc->clc->v.lmax = data->iov_len;
+    if (unlikely(atomic_load_size(&mc->clc->v.lmin, mo_Relaxed) != atomic_load_size(&mc->clc->v.lmax, mo_Relaxed))) {
+      atomic_store_size(&mc->clc->v.lmin, data->iov_len, mo_Relaxed);
+      atomic_store_size(&mc->clc->v.lmax, data->iov_len, mo_Relaxed);
+    }
   }
   return cursor_put(mc, key, data, flags);
 }
@@ -23658,7 +23795,8 @@ got_node:
   } else if (likely(data)) {
     if (op <= MDBX_GET_BOTH_RANGE) {
       /* @anchor: cursor-seek-dupsort-badvalsize */
-      if (unlikely(data->iov_len < mc->clc->v.lmin || data->iov_len > mc->clc->v.lmax)) {
+      if (unlikely(data->iov_len < atomic_load_size(&mc->clc->v.lmin, mo_Relaxed) ||
+                   data->iov_len > atomic_load_size(&mc->clc->v.lmax, mo_Relaxed))) {
         ret.err = MDBX_BAD_VALSIZE;
         return ret;
       }
@@ -24817,16 +24955,19 @@ int cursor_dupsort_setup(MDBX_cursor *mc, const node_t *node, const page_t *mp) 
       ERROR("mismatched nested-db flags %u", mc->tree->flags);
       goto bailout;
     }
+    const size_t v_lmin = atomic_load_size(&mc->clc->v.lmin, mo_Relaxed);
+    const size_t v_lmax = atomic_load_size(&mc->clc->v.lmax, mo_Relaxed);
     if (!MDBX_DISABLE_VALIDATION &&
-        unlikely(mx->nested_tree.dupfix_size < mc->clc->v.lmin || mx->nested_tree.dupfix_size > mc->clc->v.lmax)) {
+        unlikely(mx->nested_tree.dupfix_size < v_lmin || mx->nested_tree.dupfix_size > v_lmax)) {
       ERROR("mismatched nested-db.dupfix_size (%u) <> min/max value-length "
             "(%zu/%zu)",
-            mx->nested_tree.dupfix_size, mc->clc->v.lmin, mc->clc->v.lmax);
+            mx->nested_tree.dupfix_size, v_lmin, v_lmax);
       goto bailout;
     }
     mc->tree->dupfix_size = mx->nested_tree.dupfix_size;
-    mc->clc->v.lmin = mc->clc->v.lmax = mx->nested_tree.dupfix_size;
-    cASSERT0(mc, mc->clc->v.lmax >= mc->clc->v.lmin);
+    atomic_store_size(&mc->clc->v.lmin, mx->nested_tree.dupfix_size, mo_Relaxed);
+    atomic_store_size(&mc->clc->v.lmax, mx->nested_tree.dupfix_size, mo_Relaxed);
+    cASSERT0(mc, atomic_load_size(&mc->clc->v.lmax, mo_Relaxed) >= atomic_load_size(&mc->clc->v.lmin, mo_Relaxed));
   }
 
   DEBUG("Sub-db dbi %zu root page %" PRIaPGNO, cursor_dbi(&mx->cursor), mx->nested_tree.root);
@@ -25477,8 +25618,13 @@ int dbi_update(MDBX_txn *txn, bool commit) {
           env->dbs_flags[dbi] = 0;
           env->kvs[dbi].name.iov_len = 0;
           env->kvs[dbi].name.iov_base = nullptr;
+          /* the publication of the slot close (all the plain stores above) is
+           * carried by the release-store of the sequence itself; the buffer is
+           * unreachable as a chain node (next/timestamp) until it is linked
+           * into the defer list, which is read only under dbi_lock; its
+           * dereference through a stale fastpath snapshot is carried by the
+           * >= 1 second dbi_defer_release() delay */
           atomic_store32(&env->dbi_seqs[dbi], seq, mo_AcquireRelease);
-          osal_fence_producer();
           item->next = defer_chain;
           defer_chain = item;
         } else {
@@ -25689,8 +25835,10 @@ int dbi_bind(MDBX_txn *txn, const size_t dbi, unsigned user_flags, MDBX_cmp_func
   eASSERT0(env, env->dbs_flags[dbi] != DB_POISON);
   if ((env->dbs_flags[dbi] & DB_VALID) == 0) {
     eASSERT0(env, !env->kvs[dbi].clc.k.cmp && !env->kvs[dbi].clc.v.cmp && !env->kvs[dbi].name.iov_len &&
-                      !env->kvs[dbi].name.iov_base && !env->kvs[dbi].clc.k.lmax && !env->kvs[dbi].clc.k.lmin &&
-                      !env->kvs[dbi].clc.v.lmax && !env->kvs[dbi].clc.v.lmin);
+                      !env->kvs[dbi].name.iov_base && !atomic_load_size(&env->kvs[dbi].clc.k.lmax, mo_Relaxed) &&
+                      !atomic_load_size(&env->kvs[dbi].clc.k.lmin, mo_Relaxed) &&
+                      !atomic_load_size(&env->kvs[dbi].clc.v.lmax, mo_Relaxed) &&
+                      !atomic_load_size(&env->kvs[dbi].clc.v.lmin, mo_Relaxed));
   } else {
     eASSERT0(env, !(txn->dbi_state[dbi] & DBI_VALID) || (txn->dbs[dbi].flags | DB_VALID) == env->dbs_flags[dbi]);
     eASSERT0(env, env->kvs[dbi].name.iov_base || dbi < CORE_DBS);
@@ -25842,9 +25990,15 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
     if (env->kvs[MAIN_DBI].clc.k.cmp(&name, &env->kvs[scan].name) == 0) {
       slot = scan;
       /* The drop's shape is saved before dbi_check(): its lazy import rewrites the state
-       * (DBI_OLDEN without the family bits) when the slot's sequence has drifted. */
-      family_bits = txn->dbi_state[slot] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY);
-      slain_origin = (txn->dbi_state[slot] & DBI_SLAIN) != 0;
+       * (DBI_OLDEN without the family bits) when the slot's sequence has drifted. The guard
+       * access yields 0 for a slot this transaction has not imported yet - the correct shape,
+       * since a commit-time drop closes the slot (the scan cannot match it) and a family-local
+       * drop defines the state itself (the dbi-state-shape-of-unimported-slot lemma of
+       * docs/engineering/libmdbx-invariants.md). A direct read would depend on the recycled
+       * transaction's memory, which the setup declares by VALGRIND_MAKE_MEM_UNDEFINED(). */
+      const uint8_t drop_shape = dbi_state(txn, slot);
+      family_bits = drop_shape & (DBI_CREAT | DBI_FRESH | DBI_DIRTY);
+      slain_origin = (drop_shape & DBI_SLAIN) != 0;
       rc = dbi_check(txn, slot);
       if (unlikely(rc != MDBX_SUCCESS)) {
         if (rc != MDBX_BAD_DBI)
@@ -25947,7 +26101,9 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
         /* The reset above and/or the lazy import stripped the drop's mark on the way to the bind
          * (the arrivals before the reset still carry it - the rewrite below is the same shape):
          * restore what mdbx_drop() left, so the commit closes the slot of the dropped table and
-         * the abort closes the slot of a table created in this family. This single point covers
+         * the abort closes the slot of a table created in this family. Only a family-local drop
+         * can be the origin (a commit-time one closes the slot, the scan cannot match it), so the
+         * guard-read shape above never re-marks a foreign live slot. This single point covers
          * every error exit of the leg after the reset - the import's refusal, dbi_bind()'s
          * comparator-tail MDBX_EINVAL and its re-create leg's refusals, and the fetch's
          * snapshot-refusal codes - dbi_bind_fail_slain() is the same restoration for the direct
@@ -26000,13 +26156,15 @@ static int dbi_open_locked(MDBX_txn *txn, cursor_couple_t *maindb_cx, unsigned u
 
 create:
   tASSERT0(txn, rc == MDBX_SUCCESS || rc == MDBX_NOTFOUND);
-  uint8_t dbi_state =
+  /* not "dbi_state": that name would shadow the dbi_state() accessor to the end of the function
+   * and block the guard accesses below */
+  uint8_t state_shape =
       clone ? DBI_LINDO | DBI_VALID | DBI_FRESH : /* re-opened after uncommitted close */ DBI_LINDO | DBI_VALID;
   if (unlikely(rc != MDBX_SUCCESS)) {
     rc = tbl_create(txn, &maindb_cx->outer, slot, &name, user_flags);
     if (unlikely(rc != MDBX_SUCCESS))
       goto bailout;
-    dbi_state |= clone ? DBI_CREAT | DBI_DIRTY : /* re-created after uncommitted removal */ DBI_DIRTY;
+    state_shape |= clone ? DBI_CREAT | DBI_DIRTY : /* re-created after uncommitted removal */ DBI_DIRTY;
   }
 
   /* Got info, register DBI in this txn */
@@ -26021,7 +26179,7 @@ create:
   eASSERT0(env, !txn->cursors[slot]);
   /* для клонов слот заявлен этим вызовом и битов «новой таблицы» семьи не
    * несёт; для повторного создания на слоте из ветки скана сохраняем их */
-  txn->dbi_state[slot] = dbi_state | (clone ? 0 : (txn->dbi_state[slot] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY)));
+  txn->dbi_state[slot] = state_shape | (clone ? 0 : (txn->dbi_state[slot] & (DBI_CREAT | DBI_FRESH | DBI_DIRTY)));
   if (clone) {
     env->dbs_flags[slot] = (uint8_t)txn->dbs[slot].flags;
     rc = dbi_bind(txn, slot, user_flags, keycmp, datacmp);
@@ -26142,8 +26300,20 @@ int dbi_open(MDBX_txn *txn, const MDBX_val *const name, unsigned user_flags, MDB
     if (!name_match)
       continue;
 
-    /* re-validate the slot against a possibly stale writeback, both sides */
-    osal_fence_full();
+    /* Re-validate the slot against a possibly stale writeback. The consumer
+     * fence anchors the consequential validation reads below to the
+     * snap_cmp() call: the user comparator is an opaque code that may store
+     * and even re-enter the API mutating the registry (under dbi_lock), so
+     * these reads must not be performed before the call has completed. The
+     * seq_cst strength is not required: the comparator's own stores have no
+     * cross-thread counterpart, for no observer makes a decision pairing
+     * them with this validation's reads - the registry writers read only the
+     * registry under dbi_lock, so the full fence would just drain the store
+     * buffer (the explicit-fence-last-resort lemma of
+     * docs/engineering/libmdbx-invariants.md). The lifetime of snap_name,
+     * which the comparator dereferences before this validation, rests on the
+     * >= 1 second defer delay of dbi_defer_release(), not on any fence. */
+    osal_fence_consumer();
     if (user_flags != MDBX_ACCEDE &&
         (((user_flags ^ snap.flags) & DB_PERSISTENT_FLAGS) || (keycmp && keycmp != env->kvs[slot].clc.k.cmp) ||
          (datacmp && datacmp != env->kvs[slot].clc.v.cmp)))
@@ -26155,14 +26325,26 @@ int dbi_open(MDBX_txn *txn, const MDBX_val *const name, unsigned user_flags, MDB
     if (unlikely(rc != MDBX_SUCCESS)) {
       if (rc != MDBX_BAD_DBI)
         return rc;
-      if (txn->dbi_state[slot] & DBI_SLAIN) {
+      /* The shape reads of this leg go through the guard: unlike the scan branch (under dbi_lock),
+       * this lockfree leg allows the import's real early MDBX_BAD_DBI - a concurrent mdbx_dbi_close()
+       * of the same slot between the fastpath validation and dbi_check() frees the slot, the lazy
+       * import answers its early refusal without importing, and a direct read would hit the recycled
+       * transaction's memory the setup declares by VALGRIND_MAKE_MEM_UNDEFINED(). The guard answers
+       * the deterministic 0-shape for the unimported slot: neither DBI_SLAIN nor (DBI_OLDEN|DBI_LINDO)
+       * nor DBI_LINDO, so this leg answers its MDBX_BAD_DBI regardless of MDBX_CREATE - the honest,
+       * garbage-independent refusal for a slot concurrently closed under this open (a defined,
+       * imported shape keeps the branches below as before). Routed to the locking slowpath instead,
+       * the collision would silently re-open the table (possibly reusing the just-freed slot) - the
+       * early refusal is the smaller surprise (the dbi-state-shape-of-unimported-slot lemma of
+       * docs/engineering/libmdbx-invariants.md). */
+      if (dbi_state(txn, slot) & DBI_SLAIN) {
         /* таблица была удалена в этой или в зафиксированной дочерней транзакции,
          * метка может быть в композиции с битами «новой таблицы» семьи */
         if ((user_flags & MDBX_CREATE) == 0)
           return MDBX_NOTFOUND;
         goto slowpath_locking;
       }
-      if (txn->dbi_state[slot] != (DBI_OLDEN | DBI_LINDO) && txn->dbi_state[slot] != DBI_LINDO)
+      if (dbi_state(txn, slot) != (DBI_OLDEN | DBI_LINDO) && dbi_state(txn, slot) != DBI_LINDO)
         return rc;
       /* хендл использовался, стал невалидным, но теперь явно пере-открывается,
        * либо был инициализирован в дочерней транзакции, но она была прервана */
@@ -26315,8 +26497,13 @@ static defer_free_item_t *dbi_close_locked(MDBX_env *env, size_t dbi) {
     env->dbs_flags[dbi] = 0;
     env->kvs[dbi].name.iov_len = 0;
     env->kvs[dbi].name.iov_base = nullptr;
+    /* the publication of the slot close (all the plain stores above) is
+     * carried by the release-store of the sequence itself; the buffer is
+     * unreachable as a chain node (next/timestamp) until it is linked into
+     * the defer list, which is read only under dbi_lock; its dereference
+     * through a stale fastpath snapshot is carried by the >= 1 second
+     * dbi_defer_release() delay */
     atomic_store32(&env->dbi_seqs[dbi], seq, mo_AcquireRelease);
-    osal_fence_producer();
     defer_item->next = nullptr;
 
     if (env->n_dbi == dbi + 1) {
@@ -28788,10 +28975,11 @@ __cold int dxb_setup(MDBX_env *env, const int lck_rc, const mdbx_mode_t mode_bit
   }
   env->dbs_flags[FREE_DBI] = DB_VALID | MDBX_INTEGERKEY;
   env->kvs[FREE_DBI].clc.k.cmp = ncmp_uint_align4; /* aligned MDBX_INTEGERKEY */
-  env->kvs[FREE_DBI].clc.k.lmax = env->kvs[FREE_DBI].clc.k.lmin = 8;
+  atomic_store_size(&env->kvs[FREE_DBI].clc.k.lmin, 8, mo_Relaxed);
+  atomic_store_size(&env->kvs[FREE_DBI].clc.k.lmax, 8, mo_Relaxed);
   env->kvs[FREE_DBI].clc.v.cmp = ncmp_lenfast;
-  env->kvs[FREE_DBI].clc.v.lmin = 4;
-  env->kvs[FREE_DBI].clc.v.lmax = mdbx_env_get_maxvalsize_ex(env, MDBX_INTEGERKEY);
+  atomic_store_size(&env->kvs[FREE_DBI].clc.v.lmin, 4, mo_Relaxed);
+  atomic_store_size(&env->kvs[FREE_DBI].clc.v.lmax, mdbx_env_get_maxvalsize_ex(env, MDBX_INTEGERKEY), mo_Relaxed);
   clc_reset_methods(&env->kvs[FREE_DBI].clc.k);
   clc_reset_methods(&env->kvs[FREE_DBI].clc.v);
 
@@ -29431,7 +29619,6 @@ __cold static int meta_rw_place(const MDBX_env *env, const size_t view, const ui
     return osal_alias_guard_map(&env->dxb_mmap, view, hint, result_base);
   return osal_alias_map(&env->dxb_mmap, view, (void *)hint, result_base);
 }
-
 /* Places the alias span below the given base: the four descending candidates with the below-check
  * (a hint the system ignored comes out at or above the base - the place that must stay free for
  * the geometry changes - and is rejected and unmapped), then, unless declined, the system choice
@@ -35709,7 +35896,9 @@ __cold static int lck_setup_locked(MDBX_env *env, int lck_seize_rc) {
     /* finalyze LCK-file initialization */
     lck->os_and_format = MDBX_LOCK_FORMAT;
     lck_options_init_defaults(env, lck);
-    lck->pgops.wops.weak = 1;
+    /* The write-count preset follows the PGOP_STAT option: with the statistics
+     * disabled the whole pgops structure is inert and the preset stays zero. */
+    lck->pgops.wops.weak = MDBX_ENABLE_PGOP_STAT;
     err = osal_msync(&env->lck_mmap, (size_t)size, MDBX_SYNC_DATA | MDBX_SYNC_SIZE);
     if (unlikely(err != MDBX_SUCCESS)) {
       ERROR("initial-%s for lck-file failed, err %d", "msync/fsync", err);
@@ -40259,7 +40448,12 @@ __hot orsi_rw_t mvcc_snapshot_oldest_rw(const MDBX_txn *const txn, const bool ma
   const uint32_t nothing_changed_signature = NOTHING_CHANGED_SIGNATURE;
   tASSERT0(txn, (txn->flags & txn_ro_flat) == 0);
   lck_t *const lck = txn->env->lck;
-  uint64_t oldest_retired_pages = lck->cached_oldest_retired.weak;
+  /* Always re-assigned before any use (the scan pass fills it from the steady
+   * meta-page or an older reader's slot, and the scan-skipping paths never
+   * reach the use); the zero initializer only satisfies the optimizer's
+   * uninitialized analysis, which cannot prove the re-assignment through the
+   * scan loop at optimization-enabled builds. */
+  uint64_t oldest_retired_pages = 0;
   const txnid_t prev_oldest = atomic_load64(&lck->cached_oldest_txnid, mo_AcquireRelease);
   const meta_ptr_t steady = meta_prefer_steady(txn->env, &txn->wr.troika);
   orsi_rw_t result = {.steady_txnid = steady.txnid, .oldest_txnid = prev_oldest};
@@ -40308,9 +40502,11 @@ __hot orsi_rw_t mvcc_snapshot_oldest_rw(const MDBX_txn *const txn, const bool ma
       jitter4testing(true);
 
       const uint64_t reader_retired = atomic_load64(&lck->rdt[i].snapshot_pages_retired, mo_Relaxed);
-      /* the acquire txnid read anchors the pair: the writer publishes used/retired (relaxed)
-       * before txnid (release), so a publication this read observes is projected onto the
-       * validation re-reads below, on weakly-ordered CPUs too; the lemma
+      /* the acquire txnid read anchors the pair: the writer publishes used/retired by the
+       * release-stores of the fields themselves (mo_AcquireRelease, see ro_seize()) and
+       * then txnid (release), so a publication this read observes is projected onto the
+       * validation re-reads below (happens-before) and a torn "stale used/retired +
+       * fresh txnid" pair is caught by the re-reads; the lemma
        * `@anchor:reader-slot-double-read-validation-fence`
        * (docs/engineering/libmdbx-invariants.md) states the rule */
       const txnid_t reader_txnid = atomic_load64(&lck->rdt[i].txnid, mo_AcquireRelease);
@@ -40616,7 +40812,15 @@ __cold bool mvcc_kick_laggards(MDBX_txn *txn, const txnid_t straggler,
      * value is forged/corrupt and must never reach the (potentially
      * kill-capable) HSR callback, where POSIX kill() with pid<0 would target
      * a whole process group. */
-    if (safe64_read(&stucked->txnid) != straggler || safe64_read(&stucked->tid) != stucked_tid || (intptr_t)pid <= 0)
+    /* Revalidate the sampled (retired, txnid) pair before the callback in the
+     * `mvcc_snapshot_oldest_rw()` shape: the acquire retired re-read first,
+     * then the acquire txnid re-read, so a torn/interleaved or stale pair is
+     * rejected here (the loop re-selects) instead of leaking an unvalidated
+     * retained-pages estimate into the callback's `space`; the lemma
+     * `@anchor:reader-slot-double-read-validation-fence`
+     * (docs/engineering/libmdbx-invariants.md) states the rule. */
+    if (atomic_load64(&stucked->snapshot_pages_retired, mo_AcquireRelease) != stucked_retired ||
+        safe64_read(&stucked->txnid) != straggler || safe64_read(&stucked->tid) != stucked_tid || (intptr_t)pid <= 0)
       continue;
 
     if (optional_obstacle) {
@@ -40992,10 +41196,15 @@ __cold void MDBX_PRINTF_ARGS(2, 3) poor_page(const page_t *mp, const char *fmt, 
 }
 
 MDBX_NOTHROW_PURE_FUNCTION static clc_t value_clc(const MDBX_cursor *mc) {
-  if (likely((mc->flags & z_inner) == 0))
-    return mc->clc->v;
-  else {
-    clc_t stub = {.cmp = ncmp_equal_or_wrong, .lmin = 0, .lmax = 0};
+  if (likely((mc->flags & z_inner) == 0)) {
+    /* A local copy of the shared slot: lmin/lmax by relaxed loads, see the
+     * benign-race invariant at struct clc. */
+    clc_t copy = {.cmp = mc->clc->v.cmp,
+                  .lmin = {atomic_load_size(&mc->clc->v.lmin, mo_Relaxed)},
+                  .lmax = {atomic_load_size(&mc->clc->v.lmax, mo_Relaxed)}};
+    return copy;
+  } else {
+    clc_t stub = {.cmp = ncmp_equal_or_wrong, .lmin = {0}, .lmax = {0}};
     return stub;
   }
 }
@@ -41089,6 +41298,10 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
 
   MDBX_val here, prev = {0, 0};
   clc_t v_clc = value_clc(mc);
+  size_t v_lmin = atomic_load_size(&v_clc.lmin, mo_Relaxed);
+  size_t v_lmax = atomic_load_size(&v_clc.lmax, mo_Relaxed);
+  const size_t k_lmin = atomic_load_size(&mc->clc->k.lmin, mo_Relaxed);
+  const size_t k_lmax = atomic_load_size(&mc->clc->k.lmax, mo_Relaxed);
   for (size_t i = 0; i < nkeys; ++i) {
     if (is_dupfix_leaf(mp)) {
       const char *const key = page_dupfix_ptr(mp, i, mc->tree->dupfix_size);
@@ -41097,12 +41310,13 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
         continue;
       }
 
-      if (unlikely(leaf2_ksize != mc->clc->k.lmin)) {
-        if (unlikely(leaf2_ksize < mc->clc->k.lmin || leaf2_ksize > mc->clc->k.lmax))
-          rc = bad_page(mp, "leaf2-item size (%zu) <> min/max length (%zu/%zu)\n", leaf2_ksize, mc->clc->k.lmin,
-                        mc->clc->k.lmax);
-        else
-          mc->clc->k.lmin = mc->clc->k.lmax = leaf2_ksize;
+      if (unlikely(leaf2_ksize != k_lmin)) {
+        if (unlikely(leaf2_ksize < k_lmin || leaf2_ksize > k_lmax))
+          rc = bad_page(mp, "leaf2-item size (%zu) <> min/max length (%zu/%zu)\n", leaf2_ksize, k_lmin, k_lmax);
+        else {
+          atomic_store_size(&mc->clc->k.lmin, leaf2_ksize, mo_Relaxed);
+          atomic_store_size(&mc->clc->k.lmax, leaf2_ksize, mo_Relaxed);
+        }
       }
       if ((mc->checking & z_ignord) == 0) {
         here.iov_base = (void *)key;
@@ -41136,9 +41350,8 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
         continue;
       }
       if ((is_leaf(mp) || i > 0)) {
-        if (unlikely(ksize < mc->clc->k.lmin || ksize > mc->clc->k.lmax))
-          rc = bad_page(mp, "node[%zu] key size (%zu) <> min/max key-length (%zu/%zu)\n", i, ksize, mc->clc->k.lmin,
-                        mc->clc->k.lmax);
+        if (unlikely(ksize < k_lmin || ksize > k_lmax))
+          rc = bad_page(mp, "node[%zu] key size (%zu) <> min/max key-length (%zu/%zu)\n", i, ksize, k_lmin, k_lmax);
         if ((mc->checking & z_ignord) == 0) {
           here.iov_base = (void *)key;
           here.iov_len = ksize;
@@ -41179,9 +41392,8 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
                         data + dsize - end_of_page);
           continue;
         }
-        if (unlikely(dsize <= v_clc.lmin || dsize > v_clc.lmax))
-          rc = bad_page(mp, "big-node data size (%zu) <> min/max value-length (%zu/%zu)\n", dsize, v_clc.lmin,
-                        v_clc.lmax);
+        if (unlikely(dsize <= v_lmin || dsize > v_lmax))
+          rc = bad_page(mp, "big-node data size (%zu) <> min/max value-length (%zu/%zu)\n", dsize, v_lmin, v_lmax);
         if (unlikely(node_size_len(node_ks(node), dsize) <= mc->txn->env->leaf_nodemax) &&
             mc->tree != &mc->txn->dbs[FREE_DBI])
           poor_page(mp, "too small data (%zu bytes) for bigdata-node", dsize);
@@ -41213,8 +41425,8 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
         /* wrong, but already handled */
         continue;
       case 0 /* usual */:
-        if (unlikely(dsize < v_clc.lmin || dsize > v_clc.lmax)) {
-          rc = bad_page(mp, "node-data size (%zu) <> min/max value-length (%zu/%zu)\n", dsize, v_clc.lmin, v_clc.lmax);
+        if (unlikely(dsize < v_lmin || dsize > v_lmax)) {
+          rc = bad_page(mp, "node-data size (%zu) <> min/max value-length (%zu/%zu)\n", dsize, v_lmin, v_lmax);
           continue;
         }
         break;
@@ -41269,14 +41481,14 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
                 continue;
               }
 
-              if (unlikely(sub_ksize != v_clc.lmin)) {
-                if (unlikely(sub_ksize < v_clc.lmin || sub_ksize > v_clc.lmax))
+              if (unlikely(sub_ksize != v_lmin)) {
+                if (unlikely(sub_ksize < v_lmin || sub_ksize > v_lmax))
                   rc = bad_page(mp,
                                 "nested-leaf2-key size (%zu) <> min/max "
                                 "value-length (%zu/%zu)\n",
-                                sub_ksize, v_clc.lmin, v_clc.lmax);
+                                sub_ksize, v_lmin, v_lmax);
                 else
-                  v_clc.lmin = v_clc.lmax = sub_ksize;
+                  v_lmin = v_lmax = sub_ksize;
               }
               if ((mc->checking & z_ignord) == 0) {
                 sub_here.iov_base = (void *)sub_key;
@@ -41312,11 +41524,11 @@ __cold int page_check(const MDBX_cursor *const mc, const page_t *const mp) {
               const size_t sub_dsize = node_ds(sub_node);
               /* char *sub_data = node_data(sub_node); */
 
-              if (unlikely(sub_ksize < v_clc.lmin || sub_ksize > v_clc.lmax))
+              if (unlikely(sub_ksize < v_lmin || sub_ksize > v_lmax))
                 rc = bad_page(mp,
                               "nested-node-key size (%zu) <> min/max "
                               "value-length (%zu/%zu)\n",
-                              sub_ksize, v_clc.lmin, v_clc.lmax);
+                              sub_ksize, v_lmin, v_lmax);
               if ((mc->checking & z_ignord) == 0) {
                 sub_here.iov_base = (void *)sub_key;
                 sub_here.iov_len = sub_ksize;
@@ -45500,8 +45712,6 @@ __hot txnid_t tbl_root_txnid(const MDBX_txn *txn, const size_t dbi) {
 }
 
 int tbl_setup(const MDBX_env *env, volatile kvx_t *const kvx, const tree_t *const db) {
-  osal_memory_fence(mo_AcquireRelease, false);
-
   if (unlikely(!check_table_flags(db->flags))) {
     ERROR("incompatible or invalid db.flags (0x%x) ", db->flags);
     return MDBX_INCOMPATIBLE;
@@ -45517,21 +45727,37 @@ int tbl_setup(const MDBX_env *env, volatile kvx_t *const kvx, const tree_t *cons
     v_lmin = v_lmax = db->dupfix_size;
   }
 
-  kvx->clc.k.lmin = keysize_min(db->flags);
-  kvx->clc.k.lmax = env_keysize_max(env, db->flags);
+  atomic_store_size(&kvx->clc.k.lmin, keysize_min(db->flags), mo_Relaxed);
+  atomic_store_size(&kvx->clc.k.lmax, env_keysize_max(env, db->flags), mo_Relaxed);
   clc_reset_methods(&kvx->clc.k);
   clc_reset_methods(&kvx->clc.v);
   if (unlikely(!kvx->clc.k.cmp)) {
     kvx->clc.v.cmp = builtin_datacmp(db->flags);
     kvx->clc.k.cmp = builtin_keycmp(db->flags);
   }
-  kvx->clc.v.lmin = v_lmin;
-  osal_memory_fence(mo_Relaxed, true);
-  kvx->clc.v.lmax = v_lmax;
-  osal_memory_fence(mo_AcquireRelease, true);
+  atomic_store_size(&kvx->clc.v.lmin, v_lmin, mo_Relaxed);
+  atomic_store_size(&kvx->clc.v.lmax, v_lmax, mo_Relaxed);
+  /* The callers fall into three classes. The seq paths rebind a slot and
+   * publish the stores above by the release-store of env->dbi_seqs[]
+   * (mo_AcquireRelease) - latch_maindb_locked() in src/txn.c, dbi_rebind()
+   * and the MAIN_DBI recreate of dbi_open_locked() in src/dbi.c - so readers
+   * acquire that sequence before re-reading the slot. The ifneed paths
+   * (tbl_setup_ifneed() from couple_init(), tbl_refresh() and
+   * dbi_bind_recreate()) fill a not-yet-configured slot of the same
+   * incarnation with idempotently-equal values; the seq compare of
+   * dbi_check()/dbi_changed() protects the caller's own answer, not the
+   * shared slot against a concurrent rebind (pre-existing, out of scope),
+   * and no cross-thread edge is claimed for a reader skipping on
+   * lmax != 0 - the pre-existing window, outside this rework's scope.
+   * dbi_rebind_rollback() restores the previously published values under
+   * env->dbi_lock - which orders the restore against the mutex holders
+   * only; the publication of the restored values to the non-locking readers
+   * is a separate, pre-existing concern (not this rework's scope). The
+   * remaining callers (the compacting and the walk passes) fill a
+   * stack-local kvx, nothing to publish. */
 
-  eASSERT0(env, kvx->clc.k.lmax >= kvx->clc.k.lmin);
-  eASSERT0(env, kvx->clc.v.lmax >= kvx->clc.v.lmin);
+  eASSERT0(env, atomic_load_size(&kvx->clc.k.lmax, mo_Relaxed) >= atomic_load_size(&kvx->clc.k.lmin, mo_Relaxed));
+  eASSERT0(env, atomic_load_size(&kvx->clc.v.lmax, mo_Relaxed) >= atomic_load_size(&kvx->clc.v.lmin, mo_Relaxed));
   return MDBX_SUCCESS;
 }
 
@@ -46846,8 +47072,8 @@ static int page_merge(MDBX_cursor *csrc, MDBX_cursor *cdst) {
           cASSERT0(mn, mn->top > csrc->top);
           key = page_dupfix_key(mp, mn->ki[mn->top], csrc->tree->dupfix_size);
         }
-        cASSERT0(mn, key.iov_len >= csrc->clc->k.lmin);
-        cASSERT0(mn, key.iov_len <= csrc->clc->k.lmax);
+        cASSERT0(mn, key.iov_len >= atomic_load_size(&csrc->clc->k.lmin, mo_Relaxed));
+        cASSERT0(mn, key.iov_len <= atomic_load_size(&csrc->clc->k.lmax, mo_Relaxed));
 
         const size_t dst_room = page_room(pdst);
         const size_t src_used = page_used(cdst->txn->env, psrc);
@@ -47771,10 +47997,12 @@ cursor_to_search_foliage(const MDBX_cursor *mc) {
 
     if (mc->tree->flags & MDBX_INTEGERKEY) {
       const size_t keylen = mc->tree->dupfix_size;
-      cASSERT0(mc, keylen >= mc->clc->k.lmin && keylen <= mc->clc->k.lmax && (keylen == 4 || keylen == 8));
-      if (/* paranoia */ keylen >= mc->clc->k.lmin && keylen <= mc->clc->k.lmax && (keylen == 4 || keylen == 8)) {
-        mc->clc->k.lmin = keylen;
-        mc->clc->k.lmax = keylen;
+      const size_t lmin = atomic_load_size(&mc->clc->k.lmin, mo_Relaxed);
+      const size_t lmax = atomic_load_size(&mc->clc->k.lmax, mo_Relaxed);
+      cASSERT0(mc, keylen >= lmin && keylen <= lmax && (keylen == 4 || keylen == 8));
+      if (/* paranoia */ keylen >= lmin && keylen <= lmax && (keylen == 4 || keylen == 8)) {
+        atomic_store_size(&mc->clc->k.lmin, keylen, mo_Relaxed);
+        atomic_store_size(&mc->clc->k.lmax, keylen, mo_Relaxed);
       }
       size_t ordinal = 0;
 #ifndef cmp_uint_align2
@@ -47788,7 +48016,7 @@ cursor_to_search_foliage(const MDBX_cursor *mc) {
       if (comparator == ncmp_uint_unaligned)
         ordinal = keylen;
       if (ordinal) {
-        if ((mc->txn->env->flags & MDBX_VALIDATION) == 0 && ordinal == mc->clc->k.lmin && ordinal == mc->clc->k.lmax) {
+        if ((mc->txn->env->flags & MDBX_VALIDATION) == 0 && ordinal == lmin && ordinal == lmax) {
           if (ordinal == 4)
             return search_foliage_uint32_dupfix;
           if (ordinal == 8)
@@ -47813,7 +48041,9 @@ cursor_to_search_foliage(const MDBX_cursor *mc) {
     page_t *mp = mc->pg[mc->top];
     cASSERT0(mc, !is_dupfix_leaf(mp) && page_numkeys(mp) > 0);
     const size_t keylen = node_ks(page_node(mp, 0));
-    cASSERT0(mc, keylen >= mc->clc->k.lmin && keylen <= mc->clc->k.lmax && (keylen == 4 || keylen == 8));
+    const size_t lmin = atomic_load_size(&mc->clc->k.lmin, mo_Relaxed);
+    const size_t lmax = atomic_load_size(&mc->clc->k.lmax, mo_Relaxed);
+    cASSERT0(mc, keylen >= lmin && keylen <= lmax && (keylen == 4 || keylen == 8));
     size_t ordinal = 0;
 #ifndef cmp_uint_align2
     if (comparator == ncmp_uint_align2)
@@ -47826,7 +48056,7 @@ cursor_to_search_foliage(const MDBX_cursor *mc) {
     if (comparator == ncmp_uint_unaligned)
       ordinal = keylen;
     if (ordinal) {
-      if ((mc->txn->env->flags & MDBX_VALIDATION) == 0 && ordinal == mc->clc->k.lmin && ordinal == mc->clc->k.lmax) {
+      if ((mc->txn->env->flags & MDBX_VALIDATION) == 0 && ordinal == lmin && ordinal == lmax) {
         if (ordinal == 4)
           return search_foliage_uint32_usual;
         if (ordinal == 8)
@@ -47871,7 +48101,7 @@ __hot sfr_t tree_search_foliage_configure(MDBX_cursor *mc, const MDBX_val *key) 
   }
   return new;
 #else
-  mc->clc->k.search_foliage = search_foliage;
+  clc_set_search_foliage(&mc->clc->k, search_foliage);
   return search_foliage(mc, key);
 #endif /* MDBX_DEBUG_SEARCH_BRANCHLESS */
 }
@@ -47934,7 +48164,9 @@ cursor_to_search_branch(const MDBX_cursor *mc) {
     cASSERT0(mc, page_numkeys(mp) > 0);
     STATIC_ASSERT(P_BRANCH == 1);
     const size_t keylen = is_dupfix_leaf(mp) ? mp->dupfix_ksize : node_ks(page_node(mp, mp->flags & P_BRANCH));
-    cASSERT0(mc, keylen >= mc->clc->k.lmin && keylen <= mc->clc->k.lmax && (keylen == 4 || keylen == 8));
+    const size_t lmin = atomic_load_size(&mc->clc->k.lmin, mo_Relaxed);
+    const size_t lmax = atomic_load_size(&mc->clc->k.lmax, mo_Relaxed);
+    cASSERT0(mc, keylen >= lmin && keylen <= lmax && (keylen == 4 || keylen == 8));
     size_t ordinal = 0;
 #ifndef cmp_uint_align2
     if (comparator == ncmp_uint_align2)
@@ -47947,7 +48179,7 @@ cursor_to_search_branch(const MDBX_cursor *mc) {
     if (comparator == ncmp_uint_unaligned)
       ordinal = keylen;
     if (ordinal) {
-      if ((mc->txn->env->flags & MDBX_VALIDATION) == 0 && ordinal == mc->clc->k.lmin && ordinal == mc->clc->k.lmax) {
+      if ((mc->txn->env->flags & MDBX_VALIDATION) == 0 && ordinal == lmin && ordinal == lmax) {
         if (ordinal == 4)
           return search_branch_uint32;
         if (ordinal == 8)
@@ -47988,7 +48220,7 @@ size_t tree_search_branch_configure(const MDBX_cursor *mc, const MDBX_val *key) 
   }
   return new_i;
 #else
-  mc->clc->k.search_branch = search_branch;
+  clc_set_search_branch(&mc->clc->k, search_branch);
   return search_branch(mc, key);
 #endif /* MDBX_DEBUG_SEARCH_BRANCHLESS */
 }
@@ -50007,8 +50239,14 @@ static int ro_slot_clean(MDBX_txn *txn) {
       } while (unlikely(safe64_read(&slot->txnid) < SAFE64_INVALID_THRESHOLD || safe64_read(&slot->tid) != txn->owner));
     }
     dxb_sanitize_tail(env, nullptr);
-    atomic_store32(&slot->snapshot_pages_used, 0, mo_Relaxed);
+    /* marker-first unpublish, as in the txn_ro_clone()'s rollback: the UINT64_MAX marker goes
+     * first and the zeros are release-stores, so a reader that acquires the fresh zeros cannot
+     * anchor the still-valid txnid; on TSO the zeros cannot become visible before the marker for
+     * the engine's validating consumers. The lemma
+     * `@anchor:reader-slot-double-read-validation-fence`
+     * (docs/engineering/libmdbx-invariants.md) states the rule */
     safe64_reset(&slot->txnid, true);
+    atomic_store32(&slot->snapshot_pages_used, 0, mo_AcquireRelease);
     atomic_store32(&env->lck->rdt_refresh_flag, true, mo_Relaxed);
   } else {
     ENSURE_OBJ(env, safe64_read(&slot->txnid) >= /* paranoia is appropriate here */ SAFE64_INVALID_THRESHOLD);
@@ -50045,8 +50283,14 @@ static int ro_seize(MDBX_txn *txn) {
         timestamp = 0;
         continue;
       }
-      atomic_store32(&slot->snapshot_pages_used, snap_pages_used, mo_Relaxed);
-      atomic_store64(&slot->snapshot_pages_retired, snap_pages_retired, mo_Relaxed);
+      /* the release-stores of the data fields carry the marker→data edge themselves: an
+       * acquire read of the fresh data synchronizes with the release-store (C11 5.1.2.4p11),
+       * so the marker of safe64_reset() above precedes the reader's re-reads and the stale
+       * txnid is ruled out (5.1.2.4p22) - an explicit fence here would be a pure loss; the
+       * lemma `@anchor:reader-slot-double-read-validation-fence`
+       * (docs/engineering/libmdbx-invariants.md) states the rule */
+      atomic_store32(&slot->snapshot_pages_used, snap_pages_used, mo_AcquireRelease);
+      atomic_store64(&slot->snapshot_pages_retired, snap_pages_retired, mo_AcquireRelease);
       safe64_write(&slot->txnid, head.txnid);
       eASSERT1(env, ro_slot_pid(slot) == osal_getpid());
       eASSERT1(env, ro_slot_tid(slot) == ((env->flags & MDBX_NOSTICKYTHREADS) ? 0 : osal_thread_self()));
@@ -50333,8 +50577,12 @@ int txn_ro_clone(const MDBX_txn *const origin, MDBX_txn *const clone) {
     if (likely(clone->ro.slot)) {
       const uint32_t pages_used = origin->ro.slot ? origin->ro.slot->snapshot_pages_used.weak : 0;
       const uint64_t pages_retired = origin->ro.slot ? origin->ro.slot->snapshot_pages_retired.weak : 0;
-      atomic_store32(&clone->ro.slot->snapshot_pages_used, pages_used, mo_Relaxed);
-      atomic_store64(&clone->ro.slot->snapshot_pages_retired, pages_retired, mo_Relaxed);
+      /* the release-stores of the data fields carry the marker→data edge themselves, see
+       * ro_seize() and the lemma `@anchor:reader-slot-double-read-validation-fence`
+       * (docs/engineering/libmdbx-invariants.md); the clone's slot carries the UINT64_MAX
+       * marker from its earlier bind/reset, sequenced-before on this thread */
+      atomic_store32(&clone->ro.slot->snapshot_pages_used, pages_used, mo_AcquireRelease);
+      atomic_store64(&clone->ro.slot->snapshot_pages_retired, pages_retired, mo_AcquireRelease);
       safe64_write(&clone->ro.slot->txnid, clone->txnid);
       if (clone->flags & MDBX_TXN_PARKED) {
         atomic_store64(&clone->ro.slot->tid, MDBX_TID_TXN_PARKED, mo_AcquireRelease);
@@ -50385,8 +50633,12 @@ int txn_ro_clone(const MDBX_txn *const origin, MDBX_txn *const clone) {
        * deliberately duplicated by the bailout in mdbx_txn_clone() (defensive:
        * the clone's slot must be left clean regardless of the caller's path) */
       if (safe64_reset_compare(&clone->ro.slot->txnid, clone->txnid)) {
-        atomic_store32(&clone->ro.slot->snapshot_pages_used, 0, mo_Relaxed);
-        atomic_store64(&clone->ro.slot->snapshot_pages_retired, 0, mo_Relaxed);
+        /* the release-stores carry the marker→data edge for the zeroing, as above: a reader
+         * that acquires the fresh zeros cannot anchor the stale-but-valid txnid, the lemma
+         * `@anchor:reader-slot-double-read-validation-fence`
+         * (docs/engineering/libmdbx-invariants.md) */
+        atomic_store32(&clone->ro.slot->snapshot_pages_used, 0, mo_AcquireRelease);
+        atomic_store64(&clone->ro.slot->snapshot_pages_retired, 0, mo_AcquireRelease);
       }
       if (clone->flags & MDBX_TXN_PARKED)
         atomic_store64(&clone->ro.slot->tid, clone->owner, mo_AcquireRelease);
@@ -50875,7 +51127,7 @@ __cold int walk_tbl(walk_ctx_t *ctx, walk_tbl_t *tbl, pgno_t parent_page) {
   if (unlikely(db->root == P_INVALID))
     return MDBX_SUCCESS; /* empty db */
 
-  kvx_t kvx = {.clc = {.k = {.lmin = INT_MAX}, .v = {.lmin = INT_MAX}}};
+  kvx_t kvx = {.clc = {.k = {.lmin = {INT_MAX}}, .v = {.lmin = {INT_MAX}}}};
   cursor_couple_t couple;
   int rc = cursor_init4walk(&couple, ctx->txn, db, &kvx);
   if (unlikely(rc != MDBX_SUCCESS))
@@ -50966,10 +51218,10 @@ __dll_export
         0,
         15,
         0,
-        1024,
+        1056,
         "", /* pre-release suffix of SemVer
-                                        0.15.0.1024 */
-        {"2026-12-20T21:09:14Z", "4b50da6a39820906e2ec9e44232396477a607815", "7bd16d635c1c2fbffc661e670dcfd63621ea41b6", "v0.15.0-1024-g7bd16d63"},
+                                        0.15.0.1056 */
+        {"2026-12-22T01:29:05Z", "5ea20dad7567d6ea2d1f6cdf171e91e73007bdc4", "9ada62533dcb36af17628764b6ce94a197d234e1", "v0.15.0-1056-g9ada6253"},
         sourcery};
 
 __dll_export

@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight

@@ -1,4 +1,4 @@
-﻿/// This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
+﻿/// This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
 /// \file mdbx.h++
 /// \brief The libmdbx C++ API header file.
 ///
@@ -9409,6 +9409,7 @@ MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX14_CONSTEXPR bool operator==(const slice &a, 
 MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX14_CONSTEXPR bool operator<(const slice &a, const slice &b) noexcept {
   return slice::compare_lexicographically(a, b) < 0;
 }
+
 MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX14_CONSTEXPR bool operator>(const slice &a, const slice &b) noexcept {
   return slice::compare_lexicographically(a, b) > 0;
 }

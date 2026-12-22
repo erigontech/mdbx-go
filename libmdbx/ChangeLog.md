@@ -70,8 +70,14 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
 ### Fixed:
 
  - Data safety and durability:
+    - Fixed an unvalidated retained-pages estimate reaching the MDBX_hsr_func callback's space ([#1049](https://github.com/Mithril-mine/libmdbx-devel/issues/1049)).
+    - Fixed fresh reader-slot data pairing with a stale txnid on weakly-ordered CPUs (AArch64/RISC-V) ([#1048](https://github.com/Mithril-mine/libmdbx-devel/issues/1048)).
+    - Fixed zeroed reader-slot values in `mdbx_reader_list()`/`mdbx_txn_info()` for a still-live reader ([#1063](https://github.com/Mithril-mine/libmdbx-devel/issues/1063)).
+    - Fixed stale reader-slot values in `mdbx_reader_list()` on weakly-ordered CPUs ([#1072](https://github.com/Mithril-mine/libmdbx-devel/issues/1072)).
     - Fixed torn reader-slot reads passing validation on weakly-ordered CPUs (AArch64/RISC-V) ([Mithril-mine/libmdbx#382](https://github.com/Mithril-mine/libmdbx/issues/382)).
     - Fixed dropped-table handles: other-flags open creates a new table, closes at commit, survives abort ([#1003](https://github.com/Mithril-mine/libmdbx-devel/issues/1003)).
+    - Fixed possible use of uninitialized table-handle state when a table is opened by name ([#1056](https://github.com/Mithril-mine/libmdbx-devel/issues/1056)).
+    - Fixed spurious NOTFOUND/BAD_DBI for an existing table when its close races a concurrent open ([#1059](https://github.com/Mithril-mine/libmdbx-devel/issues/1059)).
     - Fixed the outer transaction commit after a nested transaction dropped a table the outer wrote to ([#1023](https://github.com/Mithril-mine/libmdbx-devel/issues/1023)).
     - Fixed a fresh cursor reading and overwriting the last record after `MDBX_SET_RANGE` past the end. The fresh cursor's `mdbx_estimate_range`/`mdbx_estimate_distance`/`mdbx_cursor_distance`/`mdbx_cursor_distribute` answers moved to the positioned ones' ([#689](https://github.com/Mithril-mine/libmdbx-devel/issues/689)).
     - Fixed current-position get/put and bulk deletes acting on the last record past the end of data ([#691](https://github.com/Mithril-mine/libmdbx-devel/issues/691)).
@@ -128,6 +134,7 @@ A hardening and refinement release: data-safety and corruption-resistance fixes 
     - Fixed crafted huge item counts overflowing the estimate arithmetic; the result is clamped now ([#485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)).
 
  - Crashes, hangs and undefined behavior:
+    - Fixed misaligned-access UBSan reports in sanitizer builds missing the ENABLE_UBSAN option ([#1053](https://github.com/Mithril-mine/libmdbx-devel/issues/1053)).
     - Fixed the C++ `buffer::append()`/`add_header()` crash on a null, non-zero-length source; now throws ([#1014](https://github.com/Mithril-mine/libmdbx-devel/issues/1014)).
     - Fixed a cursor aborting after its table was dropped and deleted by another or a nested transaction ([#976](https://github.com/Mithril-mine/libmdbx-devel/issues/976)).
     - Fixed `mdbx_txn_amend()` crashing on a read-only environment; it now returns `MDBX_EACCESS` ([#694](https://github.com/Mithril-mine/libmdbx-devel/issues/694)).

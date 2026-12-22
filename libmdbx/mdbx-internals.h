@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -24,7 +24,7 @@
 
 #define xMDBX_ALLOY 1 /* alloyed build */
 
-#define MDBX_BUILD_SOURCERY a14b098943432848156362c4e2d3ed30f7fc327a7153aa78c9de7e93bee414fc_v0_15_0_1024_g7bd16d63
+#define MDBX_BUILD_SOURCERY 396e43e451b5130038a23e852e0fa9cd1d7f6edf53e1ff8c8bfdc311b0ddc5a1_v0_15_0_1056_g9ada6253
 
 #define LIBMDBX_INTERNALS
 #define MDBX_DEPRECATED
@@ -2412,10 +2412,12 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 
 /** MDBX_CHECK_MEMZEROLEN controls guards for mem(...)-family calls with a
  * possibly-zero length: ASAN/UBSAN/MEMCHECK tools treat such calls as UB,
- * while the actual platforms handle the zero-length case internally. */
+ * while the actual platforms handle the zero-length case internally. The raw-UBSan probe is a
+ * Clang/GCC 14+ builtin — see the MDBX_UNALIGNED_OK ladder comment and
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/1053; older GCC requires ENABLE_UBSAN. */
 #ifndef MDBX_CHECK_MEMZEROLEN
 #if defined(ENABLE_MEMCHECK) || defined(ENABLE_UBSAN) || defined(ENABLE_ASAN) || defined(__SANITIZE_ADDRESS__) ||      \
-    defined(__SANITIZE_UNDEFINED__)
+    defined(__SANITIZE_UNDEFINED__) || __has_feature(undefined_behavior_sanitizer)
 #define MDBX_CHECK_MEMZEROLEN 1
 #elif defined(__GLIBC__) || defined(_MSC_VER) || defined(__MINGW__) || defined(__ANDROID_API__) ||                     \
     defined(__APPLE__) || defined(_DARWIN_C_SOURCE) || defined(__FreeBSD__) || defined(__NetBSD__) ||                  \
@@ -2794,7 +2796,18 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 /** Controls allowing of unaligned access; the value is the maximum size
  * in bytes of a word that could be accessed unaligned. */
 #ifndef MDBX_UNALIGNED_OK
-#if defined(__ALIGNED__) || defined(__SANITIZE_UNDEFINED__) || defined(ENABLE_UBSAN)
+/* Sanitizer builds must take the aligned access forms: the deliberate unaligned widening
+ * of the 64-bit meta-page fields (the on-disk format puts them at offsets 4 modulo 8, since
+ * PAGEHDRSZ is 20 and meta_t cannot be 8-aligned without a format change) is tolerated by
+ * the platforms but reported by UBSan. Modern GCC and Clang do not define
+ * __SANITIZE_UNDEFINED__, so raw -fsanitize=undefined builds are detected by the
+ * __has_feature() probe, safe everywhere owing to the preface.h stub. The probe is a
+ * builtin on Clang and GCC 14+ only: older GCC (mingw gcc 13 included) stubs it to 0,
+ * such builds are not covered by the detection and require ENABLE_UBSAN; the
+ * ENABLE_UBSAN define serves the CMake/make forms and any sanitizer flavor the probe
+ * does not see. See https://github.com/Mithril-mine/libmdbx-devel/issues/1053 */
+#if defined(__ALIGNED__) || defined(__SANITIZE_UNDEFINED__) || defined(ENABLE_UBSAN) ||                                \
+    __has_feature(undefined_behavior_sanitizer)
 #define MDBX_UNALIGNED_OK 0 /* no unaligned access allowed */
 #elif defined(__ARM_FEATURE_UNALIGNED)
 #define MDBX_UNALIGNED_OK 4 /* ok unaligned for 32-bit words */
@@ -3056,9 +3069,9 @@ typedef union {
 
 /* Word-size atomic, i.e. 32-bit on 32-bit platforms and 64-bit on 64-bit ones.
  * Derived from size_t so it naturally follows the address-space width: the
- * probe-bus counters only need to track operations bounded by the address
- * space / DB geometry, and avoiding a 64-bit RMW on 32-bit platforms keeps the
- * instrumentation cheap. */
+ * probe-bus counters and the shared clc slot length constraints only need to
+ * track values bounded by the address space / DB geometry, and avoiding a
+ * 64-bit RMW on 32-bit platforms keeps the access cheap. */
 typedef union {
   volatile size_t weak;
 #if defined(__cplusplus)
@@ -3067,6 +3080,19 @@ typedef union {
   volatile _Atomic size_t c11a;
 #endif /* MDBX_HAVE_C11ATOMICS */
 } mdbx_atomic_size_t;
+
+/* Pointer-width atomic, holds a pointer as uintptr_t rather than size_t: a
+ * memory model may size pointers wider than size_t, so the atomically
+ * accessed pointer fields - the search-method pointers of the shared clc
+ * slots - use this variant. */
+typedef union {
+  volatile uintptr_t weak;
+#if defined(__cplusplus)
+  std::atomic<uintptr_t> c11a;
+#elif defined(MDBX_HAVE_C11ATOMICS)
+  volatile _Atomic uintptr_t c11a;
+#endif /* MDBX_HAVE_C11ATOMICS */
+} mdbx_atomic_uintptr_t;
 
 #ifdef MDBX_HAVE_C11ATOMICS
 
@@ -3093,6 +3119,10 @@ typedef union {
 #define mo_c11_load(fence)                                                                                             \
   (((fence) == mo_Relaxed)          ? memory_order_relaxed                                                             \
    : ((fence) == mo_AcquireRelease) ? memory_order_acquire                                                             \
+                                    : memory_order_seq_cst)
+#define mo_c11_rmw(fence)                                                                                              \
+  (((fence) == mo_Relaxed)          ? memory_order_relaxed                                                             \
+   : ((fence) == mo_AcquireRelease) ? memory_order_acq_rel                                                             \
                                     : memory_order_seq_cst)
 
 #endif /* MDBX_HAVE_C11ATOMICS */
@@ -3647,6 +3677,8 @@ typedef struct shared_lck {
 #endif /* MDBX_LOCKING > 0 */
 
   atomic_txnid_t cached_oldest_txnid;
+  /* No production reader (only the checking-build assertion in
+   * mvcc_snapshot_oldest_rw()); the field stays for the lck-file format. */
   mdbx_atomic_uint64_t cached_oldest_retired;
 
   /* Timestamp of entering an out-of-sync state. Value is represented in a

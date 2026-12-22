@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-1024-g7bd16d63 at 2026-12-20T21:09:14Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1056-g9ada6253 at 2026-12-22T01:29:05Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -390,12 +390,28 @@ typedef struct search_foliage_result {
 typedef size_t (*MDBX_search_branch)(const MDBX_cursor *mc, const MDBX_val *key);
 typedef sfr_t (*MDBX_search_foliage)(MDBX_cursor *mc, const MDBX_val *key);
 
-/* Comparing/ordering and length constraints */
+/* Comparing/ordering and length constraints.
+ *
+ * The instances of the shared kvx-table (env->kvs[dbi].clc) are read by
+ * arbitrary threads, while lmin/lmax and the search methods are narrowed
+ * from the search hot path (tree_search_*_configure(), the page checks,
+ * the cursor setup) by relaxed-atomic stores. Every narrowing is
+ * idempotent within a configuration, and each store site is guarded by
+ * the fallback checks (the key length within [lmin, lmax], the
+ * ordinal == lmin == lmax equality, the dupfix_size against the current
+ * bounds). So an observer facing a torn or stale pair either fails the
+ * guard - which only re-triggers the lazy re-specialization - or passes
+ * benignly: the search itself re-verifies the page content, a false pass
+ * is an empty search. The specialized dispatch is granted only under the
+ * observer's own page width (the ordinal taken from the page the
+ * observer reads), which a torn pair does not forge into an invalid
+ * comparator. The relaxed order suffices: no other data depends on the
+ * stores' visibility order. */
 typedef struct clc {
-  MDBX_cmp_func cmp; /* comparator */
-  size_t lmin, lmax; /* min/max length constraints */
-  MDBX_search_branch search_branch;
-  MDBX_search_foliage search_foliage;
+  MDBX_cmp_func cmp;             /* comparator */
+  mdbx_atomic_size_t lmin, lmax; /* min/max length constraints */
+  mdbx_atomic_uintptr_t search_branch;
+  mdbx_atomic_uintptr_t search_foliage;
   void *reserve_node_add;
   void *reserve_node_del;
 } clc_t;

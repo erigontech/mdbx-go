@@ -409,3 +409,36 @@ function(mdbx_scale_dir_test_timeouts)
     endif()
   endforeach()
 endfunction()
+
+# The in-test soft budget of a heavy or long-running unit (tests/AGENTS.md,
+# "Test timeouts", "Runtime budget and timeouts"): the RUNTIME_LIMIT guards
+# (`MDBX_TST_TIMEOUT_SKIP()` and the explicit `MDBX_GTEST_IS_EXECUTION_TIMEOUT()`
+# shape) spend a share of the unit's own scaled ctest TIMEOUT (3/4), not the
+# shared cell budget, and a guard without a configured limit is a dead letter.
+# This is the single derivation of that share (issue
+# https://github.com/Mithril-mine/libmdbx-devel/issues/1065): the export goes
+# into the test's ENVIRONMENT, so it must happen in the test's registering
+# directory (the CMake test properties are directory-scoped) and after the
+# mdbx_scale_dir_test_timeouts() call of the same file - the share derives
+# from the final (scaled) TIMEOUT, and the soft budget then follows the same
+# growth as the hard timeout it backs. APPENDing to ENVIRONMENT keeps the
+# entries the registration placed there first (the ASAN options, the timeout
+# scale, MDBX_TST_UNIT_NAME, the probe knobs) - the chain contract of
+# add_gtest_unit(): a (re)definition of ENVIRONMENT must not replace it. A
+# test absent from the directory (a guarded registration leaves its entry
+# absent) has nothing to configure; a registered test without a TIMEOUT
+# cannot yield a limit and fails the configure.
+function(mdbx_set_gtest_runtime_limit mdbx_runtime_limit_name)
+  if(NOT TEST ${mdbx_runtime_limit_name})
+    return()
+  endif()
+  get_property(mdbx_runtime_limit_timeout TEST ${mdbx_runtime_limit_name}
+               PROPERTY TIMEOUT)
+  if(NOT mdbx_runtime_limit_timeout)
+    message(FATAL_ERROR "mdbx_set_gtest_runtime_limit(${mdbx_runtime_limit_name}): the test"
+              " has no ctest TIMEOUT - its GTEST_RUNTIME_LIMIT cannot be derived")
+  endif()
+  math(EXPR mdbx_runtime_limit_share "(3 * ${mdbx_runtime_limit_timeout}) / 4")
+  set_property(TEST ${mdbx_runtime_limit_name} APPEND PROPERTY
+    ENVIRONMENT "GTEST_RUNTIME_LIMIT=${mdbx_runtime_limit_share}")
+endfunction()
