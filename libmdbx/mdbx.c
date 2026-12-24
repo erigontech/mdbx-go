@@ -8710,6 +8710,9 @@ int osal_fsetsize(mdbx_filehandle_t fd, const uint64_t length) {
 
   const uint64_t allocated = UINT64_C(512) * info.st_blocks;
   if (length > allocated) {
+    /* Without holes below the current size only the tail needs blocks: allocating from zero again walks every
+     * block of the file, which costs time proportional to the file size at each growth step on tmpfs. */
+    const uint64_t from = allocated >= (uint64_t)info.st_size ? (uint64_t)info.st_size : 0;
 
 #ifdef FALLOC_FL_ALLOCATE_RANGE
 #define MDBX_FALLOC_FL_ALLOCATE_RANGE FALLOC_FL_ALLOCATE_RANGE
@@ -8732,12 +8735,13 @@ int osal_fsetsize(mdbx_filehandle_t fd, const uint64_t length) {
     MPROBE_FAULT(fsetsize_fallocate_errno, injected); /* testing: fail as fallocate() with this errno */
     int rc = -1;
     if (likely(!injected))
-      rc = fallocate(fd, MDBX_FALLOC_FL_ALLOCATE_RANGE | MDBX_FALLOC_FL_KEEP_SIZE, 0, length);
+      rc = fallocate(fd, MDBX_FALLOC_FL_ALLOCATE_RANGE | MDBX_FALLOC_FL_KEEP_SIZE, from, length - from);
     else
       errno = injected /* fail as fallocate() does, so the result goes through the same check */;
     /* fallocate() returns -1 and sets errno on failure */
     const int err = rc ? errno : MDBX_SUCCESS;
 #elif defined(__APPLE__)
+    (void)from;
     fstore_t store = {
         .fst_flags = F_ALLOCATECONTIG, .fst_posmode = F_PEOFPOSMODE, .fst_offset = 0, .fst_length = length};
     int err = MDBX_SUCCESS;
@@ -8748,12 +8752,12 @@ int osal_fsetsize(mdbx_filehandle_t fd, const uint64_t length) {
         err = errno;
     }
 #elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
-    const int err = posix_fallocate(fd, 0, length);
+    const int err = posix_fallocate(fd, from, length - from);
     if (!err && length > (uint64_t)info.st_size)
       info.st_size = length /* posix_fallocate() extends the file */;
 #else
     const int err =
-        fallocate(fd, MDBX_FALLOC_FL_ALLOCATE_RANGE | MDBX_FALLOC_FL_KEEP_SIZE, 0, length) ? errno : MDBX_SUCCESS;
+        fallocate(fd, MDBX_FALLOC_FL_ALLOCATE_RANGE | MDBX_FALLOC_FL_KEEP_SIZE, from, length - from) ? errno : MDBX_SUCCESS;
     if (!err && length > (uint64_t)info.st_size)
       info.st_size = length /* fallocate() extends the file */;
 #endif
