@@ -31091,11 +31091,15 @@ int osal_fsetsize(mdbx_filehandle_t fd, const uint64_t length) {
 
   const uint64_t allocated = UINT64_C(512) * info.st_blocks;
   if (length > allocated) {
+    /* Without holes below the current size only the tail needs blocks: allocating from zero again walks every
+     * block of the file, which costs time proportional to the file size at each growth step on tmpfs. */
+    const uint64_t from = allocated >= (uint64_t)info.st_size ? (uint64_t)info.st_size : 0;
 #if defined(FALLOC_FL_ALLOCATE_RANGE) && defined(FALLOC_FL_KEEP_SIZE)
     /* prefer a low-level non-portable function to avoid glibc emulation
      * if the file system does not support the operation. */
-    int err = fallocate(fd, FALLOC_FL_ALLOCATE_RANGE | FALLOC_FL_KEEP_SIZE, 0, length);
+    int err = fallocate(fd, FALLOC_FL_ALLOCATE_RANGE | FALLOC_FL_KEEP_SIZE, from, length - from);
 #elif defined(__APPLE__)
+    (void)from;
     fstore_t store = {
         .fst_flags = F_ALLOCATECONTIG, .fst_posmode = F_PEOFPOSMODE, .fst_offset = 0, .fst_length = length};
     int err = MDBX_SUCCESS;
@@ -31106,11 +31110,11 @@ int osal_fsetsize(mdbx_filehandle_t fd, const uint64_t length) {
         err = errno;
     }
 #elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
-    const int err = posix_fallocate(fd, 0, length);
+    const int err = posix_fallocate(fd, from, length - from);
     if (!err && length > (uint64_t)info.st_size)
       info.st_size = length /* posix_fallocate() extends the file */;
 #else
-    const int err = fallocate(fd, 0, 0, length) ? errno : MDBX_SUCCESS;
+    const int err = fallocate(fd, 0, from, length - from) ? errno : MDBX_SUCCESS;
     if (!err && length > (uint64_t)info.st_size)
       info.st_size = length /* fallocate() extends the file */;
 #endif
